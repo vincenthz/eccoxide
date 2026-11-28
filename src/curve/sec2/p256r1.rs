@@ -191,6 +191,21 @@ fiat_define_weierstrass_curve!(FieldElement);
 fiat_define_weierstrass_curve_am3!(FieldElement);
 fiat_define_weierstrass_points!(FieldElement);
 
+// RFC 9380 hashing to the curve
+#[cfg(feature = "hash-to-curve")]
+use crate::params::sec2_h2c::p256r1 as h2c_params;
+
+#[cfg(feature = "hash-to-curve")]
+crate::curve::hash_to_curve::sswu_suite! {
+    params: h2c_params,
+    hash: crate::curve::hash_to_curve::sha256,
+    block: crate::curve::hash_to_curve::SHA256_BLOCK_BYTES,
+    l: 48,
+    map: direct,
+    ro: "P256_XMD:SHA-256_SSWU_RO_",
+    nu: "P256_XMD:SHA-256_SSWU_NU_",
+}
+
 #[cfg(test)]
 mod tests {
     mod fe {

@@ -10,6 +10,7 @@
 //! * montgomery: Abstraction for montgomery curve
 //! * edwards: Abstraction for (twisted) edwards curve
 //! * wnaf: utilities for Windowed Non Adjacent Form
+//! * hash_to_curve: hashing to curves (RFC 9380), with the suites of each curve
 //!
 //! For implementation of specific curve:
 //! * sec2 (e.g. p192r1, p5p256k1, p256k1, p384r1, p521r1)
@@ -25,6 +26,9 @@ pub mod montgomery;
 pub mod projective;
 pub mod weierstrass;
 pub mod wnaf;
+
+#[cfg(feature = "hash-to-curve")]
+pub mod hash_to_curve;
 
 pub use field::Sign;
 pub use group::CurveGroup;
