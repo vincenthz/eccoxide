@@ -6,8 +6,8 @@ features:
 * [ ] constant-time Result/Either (CtResult, CtEither)
 * [ ] assign-style operators (add_assign / sub_assign / mul_assign)
 * [ ] Scalar -> FieldElement conversion
-* [ ] generic hash-to-curve (point), factoring out the BLS12-381 RFC 9380
-  implementation (SSWU + isogeny + expand_message) for the other curves
+* [ ] hash-to-curve for curve448 / edwards448 (`_XOF:SHAKE256_ELL2_` suites):
+  needs `expand_message_xof` and Elligator 2 for `q = 3 mod 4` (appendix G.2.3)
 * [ ] RFC 6979 deterministic nonce generation for ECDSA
 * [ ] Schnorr signatures
 * [ ] Ed448 signatures on curve448

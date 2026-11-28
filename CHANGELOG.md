@@ -18,6 +18,28 @@
 - **Breaking**: the minimum supported Rust version (`rust-version`) is now 1.90.
   The code already needed it (`slice::reverse` in a `const fn`); the 1.85
   declared up to 0.5.1 did not build.
+- **Hash to curve**: a generic `curve::hash_to_curve` module (new
+  `hash-to-curve` feature, on by default) holds the RFC 9380 pieces shared
+  between suites: `expand_message_xmd`, generic over the hash function (given
+  as a closure, with its block size as a const parameter; `sha256`, `sha384`
+  and `sha512` provided), `hash_to_field`, the Simplified SWU map and the
+  isogeny evaluation. The BLS12-381 suites now build on it, unchanged; its
+  `bls12_381::hash_to_curve::expand_message_xmd` remains, as the SHA-256
+  instance.
+- **SEC2 curves**: `Point::hash_to_curve` / `Point::encode_to_curve`, the RFC
+  9380 suites `P256_XMD:SHA-256_SSWU_{RO,NU}_`,
+  `P384_XMD:SHA-384_SSWU_{RO,NU}_`, `P521_XMD:SHA-512_SSWU_{RO,NU}_` and
+  `secp256k1_XMD:SHA-256_SSWU_{RO,NU}_` (through the 3-isogeny of appendix
+  E.1), on p256r1, p384r1, p521r1 and p256k1.
+- **curve25519**: `Point::hash_to_curve` / `Point::encode_to_curve`, the
+  `edwards25519_XMD:SHA-512_ELL2_{RO,NU}_` suites of RFC 9380 (Elligator 2 and
+  the rational map to edwards25519), and `MontgomeryPoint::hash_to_curve` /
+  `MontgomeryPoint::encode_to_curve`, the `curve25519_XMD:SHA-512_ELL2_{RO,NU}_`
+  ones, computed through edwards25519 since a `MontgomeryPoint` only holds `u`.
+- All the new suites are checked against the RFC 9380 appendix J vectors, step
+  by step, and `expand_message_xmd` with SHA-512 against appendix K.3. The
+  constants the RFC does not publish are derived, with the relations they have
+  to satisfy asserted, by `sage/hash_to_curve.sage`.
 
 ## 0.5.1 - 2026-10-09
 

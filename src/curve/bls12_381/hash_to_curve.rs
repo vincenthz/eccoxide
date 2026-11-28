@@ -16,8 +16,9 @@
 //!
 //! # Pipeline
 //!
-//! Both suites are built from the same four steps, in this module and its
-//! callers:
+//! Both suites are the four steps of the shared
+//! [`hash_to_curve`](crate::curve::hash_to_curve) pipeline, instantiated here
+//! and in their callers:
 //!
 //! 1. [`expand_message_xmd`] stretches the message and the domain separation
 //!    tag into uniform bytes with SHA-256 (section 5.3.1).
@@ -42,32 +43,29 @@
 use super::fp::Fp;
 use super::fp2::Fp2;
 use crate::curve::field::Field;
+use crate::curve::hash_to_curve::{
+    self as h2c_generic, H2cField, IsoMap, SHA256_BLOCK_BYTES, fe_table, iso_map,
+    map_to_curve_sswu, sha256, sqrt_ratio_3mod4,
+};
 use crate::curve::projective;
 use crate::mp::ct::{Choice, CtEqual, CtSelect, CtZero};
 use crate::params::bls12_381::P_MINUS3_DIV4_BYTES;
 use crate::params::bls12_381::h2c;
-use cryptoxide::hashing::sha2::Sha256;
-
-/// Output size of SHA-256, `b / 8` in the language of section 5.3.1.
-const B_IN_BYTES: usize = 32;
-
-/// Input block size of SHA-256, `s / 8`.
-const S_IN_BYTES: usize = 64;
 
 /// Bytes of uniform randomness per `Fp` element:
 /// `L = ceil((ceil(log2(p)) + k) / 8) = ceil((381 + 128) / 8)`, for the
 /// suites' security parameter `k = 128`.
 const L: usize = 64;
 
-/// The 17-byte prefix section 5.3.3 hashes an oversize tag under.
-const OVERSIZE_DST_PREFIX: &[u8] = b"H2C-OVERSIZE-DST-";
-
 /// Expand a message and a domain separation tag into uniform bytes with
 /// SHA-256, as `expand_message_xmd` of section 5.3.1 of [RFC 9380].
 ///
+/// This is the generic
+/// [`hash_to_curve::expand_message_xmd`](crate::curve::hash_to_curve::expand_message_xmd)
+/// instantiated with SHA-256, the hash of the BLS12-381 suites.
+///
 /// The whole of `out` is filled; its length is the `len_in_bytes` of the
-/// specification and must be at most `255 * 32 = 8160` bytes (the panic bound
-/// below is the tighter of that and the specification's 65535).
+/// specification and must be at most `255 * 32 = 8160` bytes.
 ///
 /// A `dst` longer than the 255 bytes the format allows is replaced by
 /// `SHA-256("H2C-OVERSIZE-DST-" || dst)`, which is what section 5.3.3 requires
@@ -75,100 +73,7 @@ const OVERSIZE_DST_PREFIX: &[u8] = b"H2C-OVERSIZE-DST-";
 ///
 /// [RFC 9380]: https://www.rfc-editor.org/rfc/rfc9380.html
 pub fn expand_message_xmd(msg: &[u8], dst: &[u8], out: &mut [u8]) {
-    // `ell`, the number of blocks, is what the specification bounds by 255;
-    // the loop below counts them, so bound the length directly
-    assert!(
-        out.len() <= 255 * B_IN_BYTES,
-        "expand_message_xmd: output too long"
-    );
-
-    // an oversize tag is hashed down to 32 bytes (5.3.3), and the tag is
-    // always used with its length appended (`DST_prime`)
-    let hashed;
-    let dst = if dst.len() > 255 {
-        hashed = Sha256::new()
-            .update(OVERSIZE_DST_PREFIX)
-            .update(dst)
-            .finalize();
-        &hashed[..]
-    } else {
-        dst
-    };
-    let dst_len = [dst.len() as u8];
-
-    // b_0 = H(Z_pad || msg || I2OSP(len_in_bytes, 2) || I2OSP(0, 1) || DST_prime)
-    let b_0 = Sha256::new()
-        .update(&[0u8; S_IN_BYTES])
-        .update(msg)
-        .update(&(out.len() as u16).to_be_bytes())
-        .update(&[0u8])
-        .update(dst)
-        .update(&dst_len)
-        .finalize();
-
-    // b_1 = H(b_0 || I2OSP(1, 1) || DST_prime), then
-    // b_i = H((b_0 xor b_(i-1)) || I2OSP(i, 1) || DST_prime)
-    let mut b_i = Sha256::new()
-        .update(&b_0)
-        .update(&[1u8])
-        .update(dst)
-        .update(&dst_len)
-        .finalize();
-
-    for (i, chunk) in out.chunks_mut(B_IN_BYTES).enumerate() {
-        if i > 0 {
-            let mut xored = [0u8; B_IN_BYTES];
-            for (x, (a, b)) in xored.iter_mut().zip(b_0.iter().zip(b_i.iter())) {
-                *x = a ^ b;
-            }
-            b_i = Sha256::new()
-                .update(&xored)
-                .update(&[(i + 1) as u8])
-                .update(dst)
-                .update(&dst_len)
-                .finalize();
-        }
-        chunk.copy_from_slice(&b_i[..chunk.len()]);
-    }
-}
-
-/// The field operations the maps below need, as plain methods.
-///
-/// `Fp` and `Fp2` both provide all of this already; going through a local trait
-/// rather than the generic [`Field`] bounds keeps the mapping code written once
-/// and free of the operator lifetime plumbing.
-trait H2cField: Clone {
-    const ZERO: Self;
-    const ONE: Self;
-
-    /// The Simplified SWU non-square, `Z` of section 8.8.
-    ///
-    /// Appendix F.2.1 requires [`Self::sqrt_ratio`] and the map to agree on it,
-    /// which holding it here makes automatic.
-    const Z: Self;
-
-    fn add(&self, other: &Self) -> Self;
-    fn mul(&self, other: &Self) -> Self;
-    fn neg(&self) -> Self;
-    fn inverse(&self) -> Self;
-
-    /// `(is_square(u/v), sqrt(u/v))`, or `(false, sqrt(Z·u/v))` when `u/v` is
-    /// not a square — the `sqrt_ratio` of appendix F.2.1, `v != 0` assumed.
-    ///
-    /// The naive reading of that — an inversion, a quadratic character test and
-    /// a square root — costs about twice what the shortcut of each field does,
-    /// so the two implementations follow the specialized appendices instead.
-    /// Both are free of branches on the field values.
-    fn sqrt_ratio(u: &Self, v: &Self) -> (Choice, Self)
-    where
-        Self: Sized;
-
-    fn is_zero_ct(&self) -> Choice;
-    fn select(cond: Choice, a: &Self, b: &Self) -> Self;
-
-    /// `sgn0` of section 4.1: the parity of the element, with the
-    /// component-wise rule for the extension field.
-    fn sgn0(&self) -> Choice;
+    h2c_generic::expand_message_xmd::<SHA256_BLOCK_BYTES, 32, _>(sha256, msg, dst, out)
 }
 
 impl H2cField for Fp {
@@ -183,35 +88,31 @@ impl H2cField for Fp {
     fn mul(&self, other: &Self) -> Self {
         self * other
     }
+    fn square(&self) -> Self {
+        Fp::square(self)
+    }
     fn neg(&self) -> Self {
         -self
     }
     fn inverse(&self) -> Self {
         Fp::inverse(self)
     }
+    fn power(&self, e: &[u8]) -> Self {
+        Fp::power(self, e)
+    }
 
-    /// `sqrt_ratio_3mod4` of appendix F.2.1.2, step for step, which `p = 3 mod
-    /// 4` allows: one exponentiation instead of the inversion and two square
-    /// roots of the definition.
-    ///
-    /// It works because `(u·v^3)^((p-3)/4)·u·v` squares to `u/v` when `u·v^3`
-    /// is a square and to `-u/v` when it is not, the two cases being told apart
-    /// by squaring the candidate back; the second is corrected by `sqrt(-Z)`.
+    /// `sqrt_ratio_3mod4` of appendix F.2.1.2, which `p = 3 mod 4` allows: one
+    /// exponentiation instead of the inversion and two square roots of the
+    /// definition.
     fn sqrt_ratio(u: &Self, v: &Self) -> (Choice, Self) {
         /// `c2 = sqrt(-Z)`
         const C2: Fp = Fp::from_bytes_unchecked(&h2c::g1::SQRT_RATIO_C2_BYTES);
-
-        let tv1 = v.square(); // 1
-        let tv2 = u * v; // 2
-        let tv1 = &tv1 * &tv2; // 3
-        let y1 = tv1.power(&P_MINUS3_DIV4_BYTES); // 4, c1 = (p-3)/4
-        let y1 = &y1 * &tv2; // 5
-        let y2 = &y1 * &C2; // 6
-        let tv3 = &y1.square() * v; // 7, 8
-        let is_qr = CtEqual::ct_eq(&tv3, u); // 9
-        (is_qr, Fp::ct_select(is_qr, &y1, &y2)) // 10, 11
+        sqrt_ratio_3mod4(u, v, &P_MINUS3_DIV4_BYTES, &C2)
     }
 
+    fn ct_eq(&self, other: &Self) -> Choice {
+        CtEqual::ct_eq(self, other)
+    }
     fn is_zero_ct(&self) -> Choice {
         self.ct_zero()
     }
@@ -240,8 +141,14 @@ impl H2cField for Fp2 {
     fn neg(&self) -> Self {
         -self
     }
+    fn square(&self) -> Self {
+        Fp2::square(self)
+    }
     fn inverse(&self) -> Self {
         Fp2::inverse(self)
+    }
+    fn power(&self, e: &[u8]) -> Self {
+        Fp2::power(self, e)
     }
 
     /// The any-field `sqrt_ratio` of appendix F.2.1.1, step for step.
@@ -304,6 +211,9 @@ impl H2cField for Fp2 {
         (is_qr, tv3) // 27
     }
 
+    fn ct_eq(&self, other: &Self) -> Choice {
+        CtEqual::ct_eq(self, other)
+    }
     fn is_zero_ct(&self) -> Choice {
         self.ct_zero()
     }
@@ -316,115 +226,18 @@ impl H2cField for Fp2 {
     }
 }
 
-/// The Simplified SWU map of appendix F.2, onto the curve
-/// `y^2 = x^3 + a·x + b` — here always an isogenous `E'`, since the map needs
-/// `a·b != 0` and both BLS12-381 curves have `a = 0`.
-///
-/// This is the straight-line form of the specification, step for step, so it is
-/// free of branches on the field values.
-fn map_to_curve_sswu<F: H2cField>(u: &F, a: &F, b: &F) -> (F, F) {
-    let z = &F::Z;
-    let tv1 = z.mul(&u.mul(u)); // 1, 2
-    let tv2 = tv1.mul(&tv1).add(&tv1); // 3, 4
-    let tv3 = b.mul(&tv2.add(&F::ONE)); // 5, 6
-
-    // tv4 is a·Z when tv2 vanishes and a·(-tv2) otherwise, so it is never zero
-    // and the division of step 25 is always defined
-    let tv4 = a.mul(&F::select(tv2.is_zero_ct(), z, &tv2.neg())); // 7, 8
-    let tv6 = tv4.mul(&tv4); // 10
-    let tv2 = tv3.mul(&tv3).add(&a.mul(&tv6)).mul(&tv3); // 9, 11, 12, 13
-    let tv6 = tv6.mul(&tv4); // 14
-    let tv2 = tv2.add(&b.mul(&tv6)); // 15, 16
-
-    let x = tv1.mul(&tv3); // 17
-    let (is_gx1_square, y1) = F::sqrt_ratio(&tv2, &tv6); // 18
-    let y = tv1.mul(u).mul(&y1); // 19, 20
-    let x = F::select(is_gx1_square, &tv3, &x); // 21
-    let y = F::select(is_gx1_square, &y1, &y); // 22
-
-    // the sign of y follows the sign of u, which is what makes the map
-    // injective on the sign
-    let y = F::select(u.sgn0().ct_eq(&y.sgn0()), &y, &y.neg()); // 23, 24
-
-    (x.mul(&tv4.inverse()), y) // 25
-}
-
-/// Evaluate `coeffs[0] + coeffs[1]·x + ...` by Horner's rule, with an implicit
-/// leading coefficient of 1 when `monic` — the shape the isogeny denominators
-/// are given in.
-fn poly_eval<F: H2cField>(coeffs: &[F], x: &F, monic: bool) -> F {
-    let (mut acc, rest) = if monic {
-        (F::ONE, coeffs)
-    } else {
-        let (last, rest) = coeffs.split_last().expect("non-empty polynomial");
-        (last.clone(), rest)
-    };
-    for c in rest.iter().rev() {
-        acc = acc.mul(x).add(c);
-    }
-    acc
-}
-
-/// The rational maps of an isogeny `E' -> E`, as coefficients ascending in `x'`.
-///
-/// `x = x_num/x_den` and `y = y'·y_num/y_den`, with `x_den` and `y_den` monic
-/// (their leading coefficient is not stored). This is the form of appendix E.
-struct IsoMap<F: 'static> {
-    x_num: &'static [F],
-    x_den: &'static [F],
-    y_num: &'static [F],
-    y_den: &'static [F],
-}
-
-/// Push a point of `E'` through the isogeny, in projective coordinates.
-///
-/// Keeping the result projective avoids an inversion, and takes care of the
-/// exceptional case of section 6.6.3 on its own: an input where either
-/// denominator vanishes gives `Z = 0`, i.e. exactly the identity the
-/// specification asks for.
-fn iso_map<F: H2cField>(iso: &IsoMap<F>, x: &F, y: &F) -> projective::Point<F> {
-    let x_num = poly_eval(iso.x_num, x, false);
-    let x_den = poly_eval(iso.x_den, x, true);
-    let y_num = poly_eval(iso.y_num, x, false);
-    let y_den = poly_eval(iso.y_den, x, true);
-
-    let z = x_den.mul(&y_den);
-    let point = projective::Point {
-        x: x_num.mul(&y_den),
-        y: y.mul(&y_num).mul(&x_den),
-        z: z.clone(),
-    };
-    // a vanishing denominator would leave (0 : 0 : 0), which is not a valid
-    // representation of anything; hand back the canonical identity instead
-    let infinity = projective::Point {
-        x: F::ZERO,
-        y: F::ONE,
-        z: F::ZERO,
-    };
-    projective::Point {
-        x: F::select(z.is_zero_ct(), &infinity.x, &point.x),
-        y: F::select(z.is_zero_ct(), &infinity.y, &point.y),
-        z: F::select(z.is_zero_ct(), &infinity.z, &point.z),
-    }
-}
-
-/// Build a table of field elements from the byte constants of the parameters.
-macro_rules! fe_table {
-    ($fe:ty, $bytes:expr; $($i:literal)+) => {
-        [$(<$fe>::from_bytes_unchecked(&$bytes[$i])),+]
-    };
-}
-
 // --- G1: the 11-isogeny of appendix E.2 -------------------------------------
 
 const G1_ISO_A: Fp = Fp::from_bytes_unchecked(&h2c::g1::ISO_A_BYTES);
 const G1_ISO_B: Fp = Fp::from_bytes_unchecked(&h2c::g1::ISO_B_BYTES);
 
-const G1_X_NUM: [Fp; 12] = fe_table!(Fp, h2c::g1::ISO_K1_BYTES; 0 1 2 3 4 5 6 7 8 9 10 11);
-const G1_X_DEN: [Fp; 10] = fe_table!(Fp, h2c::g1::ISO_K2_BYTES; 0 1 2 3 4 5 6 7 8 9);
-const G1_Y_NUM: [Fp; 16] =
-    fe_table!(Fp, h2c::g1::ISO_K3_BYTES; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
-const G1_Y_DEN: [Fp; 15] = fe_table!(Fp, h2c::g1::ISO_K4_BYTES; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14);
+const G1_X_NUM: [Fp; 12] =
+    fe_table!(Fp::from_bytes_unchecked, h2c::g1::ISO_K1_BYTES; 0 1 2 3 4 5 6 7 8 9 10 11);
+const G1_X_DEN: [Fp; 10] =
+    fe_table!(Fp::from_bytes_unchecked, h2c::g1::ISO_K2_BYTES; 0 1 2 3 4 5 6 7 8 9);
+const G1_Y_NUM: [Fp; 16] = fe_table!(Fp::from_bytes_unchecked, h2c::g1::ISO_K3_BYTES; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+const G1_Y_DEN: [Fp; 15] =
+    fe_table!(Fp::from_bytes_unchecked, h2c::g1::ISO_K4_BYTES; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14);
 
 const G1_ISO: IsoMap<Fp> = IsoMap {
     x_num: &G1_X_NUM,
@@ -438,10 +251,10 @@ const G1_ISO: IsoMap<Fp> = IsoMap {
 const G2_ISO_A: Fp2 = Fp2::from_bytes_unchecked(&h2c::g2::ISO_A_BYTES);
 const G2_ISO_B: Fp2 = Fp2::from_bytes_unchecked(&h2c::g2::ISO_B_BYTES);
 
-const G2_X_NUM: [Fp2; 4] = fe_table!(Fp2, h2c::g2::ISO_K1_BYTES; 0 1 2 3);
-const G2_X_DEN: [Fp2; 2] = fe_table!(Fp2, h2c::g2::ISO_K2_BYTES; 0 1);
-const G2_Y_NUM: [Fp2; 4] = fe_table!(Fp2, h2c::g2::ISO_K3_BYTES; 0 1 2 3);
-const G2_Y_DEN: [Fp2; 3] = fe_table!(Fp2, h2c::g2::ISO_K4_BYTES; 0 1 2);
+const G2_X_NUM: [Fp2; 4] = fe_table!(Fp2::from_bytes_unchecked, h2c::g2::ISO_K1_BYTES; 0 1 2 3);
+const G2_X_DEN: [Fp2; 2] = fe_table!(Fp2::from_bytes_unchecked, h2c::g2::ISO_K2_BYTES; 0 1);
+const G2_Y_NUM: [Fp2; 4] = fe_table!(Fp2::from_bytes_unchecked, h2c::g2::ISO_K3_BYTES; 0 1 2 3);
+const G2_Y_DEN: [Fp2; 3] = fe_table!(Fp2::from_bytes_unchecked, h2c::g2::ISO_K4_BYTES; 0 1 2);
 
 const G2_ISO: IsoMap<Fp2> = IsoMap {
     x_num: &G2_X_NUM,
@@ -458,35 +271,18 @@ fn fp_from_uniform(bytes: &[u8]) -> Fp {
     Fp::init_from_wide_bytes_be(wide)
 }
 
-/// `hash_to_field(msg, count)` of section 5.2, for `count` in `1..=2`.
-///
-/// Each element takes `m` blocks of `L` bytes, one per component of the field.
-fn hash_to_field<const COUNT: usize, const M: usize, F, G>(
-    msg: &[u8],
-    dst: &[u8],
-    build: G,
-) -> [F; COUNT]
-where
-    G: Fn(&[u8]) -> F,
-{
-    assert!(COUNT * M <= 4);
-    let mut uniform = [0u8; 4 * L];
-    let len = COUNT * M * L;
-    expand_message_xmd(msg, dst, &mut uniform[..len]);
-
-    core::array::from_fn(|i| build(&uniform[i * M * L..(i + 1) * M * L]))
-}
-
 /// `count` elements of `Fp`.
 fn hash_to_field_fp<const COUNT: usize>(msg: &[u8], dst: &[u8]) -> [Fp; COUNT] {
-    hash_to_field::<COUNT, 1, _, _>(msg, dst, fp_from_uniform)
+    h2c_generic::hash_to_field(|out| expand_message_xmd(msg, dst, out), L, fp_from_uniform)
 }
 
 /// `count` elements of `Fp2`, each `e_0 + e_1·u` from two blocks in that order.
 fn hash_to_field_fp2<const COUNT: usize>(msg: &[u8], dst: &[u8]) -> [Fp2; COUNT] {
-    hash_to_field::<COUNT, 2, _, _>(msg, dst, |raw| {
-        Fp2::new(fp_from_uniform(&raw[..L]), fp_from_uniform(&raw[L..]))
-    })
+    h2c_generic::hash_to_field(
+        |out| expand_message_xmd(msg, dst, out),
+        2 * L,
+        |raw| Fp2::new(fp_from_uniform(&raw[..L]), fp_from_uniform(&raw[L..])),
+    )
 }
 
 /// `map_to_curve` for G1: Simplified SWU onto `E'`, then the 11-isogeny to `E`.

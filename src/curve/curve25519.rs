@@ -1742,6 +1742,10 @@ impl crate::curve::group::CurveGroup for Point {
 #[cfg(feature = "ristretto255")]
 pub mod ristretto255;
 
+// RFC 9380 hashing to curve25519 and edwards25519
+#[cfg(feature = "hash-to-curve")]
+pub(crate) mod hash_to_curve;
+
 #[cfg(test)]
 mod tests {
     mod fe {

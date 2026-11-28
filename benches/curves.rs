@@ -340,3 +340,45 @@ curve_benches!("p384r1", p384r1, eccoxide::curve::sec2::p384r1);
 // p521r1's field element uses the unsaturated-Solinas representation, which
 // has no `inverse_safegcd`; its scalar (Montgomery) still gets the bench.
 curve_benches!("p521r1", p521r1, eccoxide::curve::sec2::p521r1, field_safegcd: no);
+
+/// RFC 9380 hashing to the SEC2 curves that have a suite.
+#[cfg(feature = "hash-to-curve")]
+mod hash_to_curve {
+    macro_rules! h2c_benches {
+        ($feature:literal, $name:ident, $curve:path) => {
+            #[cfg(feature = $feature)]
+            mod $name {
+                use divan::{Bencher, black_box};
+                use $curve::*;
+
+                /// `hash_to_curve`: expand, two field elements, two SSWU maps
+                /// and an addition.
+                #[divan::bench]
+                fn hash_to_curve(bencher: Bencher) {
+                    bencher.bench(|| {
+                        Point::hash_to_curve(
+                            black_box(b"benchmark message"),
+                            black_box(b"QUUX-V01-CS02-with-eccoxide-bench"),
+                        )
+                    });
+                }
+
+                /// The non-uniform encoding: one field element and one map.
+                #[divan::bench]
+                fn encode_to_curve(bencher: Bencher) {
+                    bencher.bench(|| {
+                        Point::encode_to_curve(
+                            black_box(b"benchmark message"),
+                            black_box(b"QUUX-V01-CS02-with-eccoxide-bench"),
+                        )
+                    });
+                }
+            }
+        };
+    }
+
+    h2c_benches!("p256r1", p256r1, eccoxide::curve::sec2::p256r1);
+    h2c_benches!("p384r1", p384r1, eccoxide::curve::sec2::p384r1);
+    h2c_benches!("p521r1", p521r1, eccoxide::curve::sec2::p521r1);
+    h2c_benches!("p256k1", p256k1, eccoxide::curve::sec2::p256k1);
+}

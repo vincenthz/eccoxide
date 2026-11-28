@@ -250,6 +250,31 @@ mod curve25519 {
             let a = p();
             bencher.bench(|| black_box(&a).to_montgomery());
         }
+
+        /// RFC 9380 `edwards25519_XMD:SHA-512_ELL2_RO_`: expand, two field
+        /// elements, two Elligator 2 maps, an addition and the cofactor.
+        #[cfg(feature = "hash-to-curve")]
+        #[divan::bench]
+        fn hash_to_curve(bencher: Bencher) {
+            bencher.bench(|| {
+                Point::hash_to_curve(
+                    black_box(b"benchmark message"),
+                    black_box(b"QUUX-V01-CS02-with-eccoxide-bench"),
+                )
+            });
+        }
+
+        /// The non-uniform encoding: one field element and one map.
+        #[cfg(feature = "hash-to-curve")]
+        #[divan::bench]
+        fn encode_to_curve(bencher: Bencher) {
+            bencher.bench(|| {
+                Point::encode_to_curve(
+                    black_box(b"benchmark message"),
+                    black_box(b"QUUX-V01-CS02-with-eccoxide-bench"),
+                )
+            });
+        }
     }
 
     // --- x-only Montgomery ladder -----------------------------------------
@@ -268,6 +293,19 @@ mod curve25519 {
         fn u(bencher: Bencher) {
             let g = MontgomeryPoint::GENERATOR;
             bencher.bench(|| black_box(&g).u());
+        }
+
+        /// RFC 9380 `curve25519_XMD:SHA-512_ELL2_RO_`, computed through
+        /// edwards25519 and mapped back to `u`.
+        #[cfg(feature = "hash-to-curve")]
+        #[divan::bench]
+        fn hash_to_curve(bencher: Bencher) {
+            bencher.bench(|| {
+                MontgomeryPoint::hash_to_curve(
+                    black_box(b"benchmark message"),
+                    black_box(b"QUUX-V01-CS02-with-eccoxide-bench"),
+                )
+            });
         }
     }
 }

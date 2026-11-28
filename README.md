@@ -83,8 +83,10 @@ Curves:
 * `curve25519` (default), `curve448`: the Edwards/Montgomery curves
 * `bls12-381` (default): the BLS12-381 pairing-friendly curve — G1, G2, the
   `Fp2`/`Fp6`/`Fp12` tower and the optimal-ate pairing
+* `hash-to-curve` (default): hashing to curves per RFC 9380, the
+  P256/P384/P521/secp256k1 and curve25519/edwards25519 suites on whichever of
+  those curves are enabled (pulls `cryptoxide` for SHA-2)
 * `bls12-381-hash-to-curve` (default): hashing to G1/G2 per RFC 9380
-  (pulls `cryptoxide` for SHA-256)
 * `jubjub`: the Jubjub twisted Edwards curve over BLS12-381 `Fr`
 * `ristretto255`
 
@@ -109,8 +111,8 @@ Protocols:
 
 ## Future plans
 
-Future plans include Ed448 signatures, curve9767, hash-to-curve, and other
-curves.
+Future plans include Ed448 signatures, curve9767, the curve448/edwards448
+hash-to-curve suites, and other curves.
 
 ## FAQ
 
