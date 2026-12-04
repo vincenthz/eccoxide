@@ -1,5 +1,6 @@
 //! Curve p384r1 as defined over the prime field of order 2^384 - 2^128 - 2^96 + 2^32 - 1
 
+use super::p384r1_mul::{p384_mul, p384_square};
 use crate::curve::fiat::p384_64::*;
 use crate::curve::fiat::p384_scalar_64::*;
 use crate::curve::field::{Field, FieldSqrt, Sign};
@@ -28,8 +29,8 @@ fiat_field_montgomery_impl!(
     fiat_p384_nonzero,
     fiat_p384_add,
     fiat_p384_sub,
-    fiat_p384_mul,
-    fiat_p384_square,
+    p384_mul,
+    p384_square,
     fiat_p384_opp,
     fiat_p384_to_bytes,
     fiat_p384_from_bytes,

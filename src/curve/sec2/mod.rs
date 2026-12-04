@@ -26,5 +26,7 @@ pub mod p256r1;
 pub mod p256r1_mul;
 #[cfg(feature = "p384r1")]
 pub mod p384r1;
+#[cfg(feature = "p384r1")]
+pub mod p384r1_mul;
 #[cfg(feature = "p521r1")]
 pub mod p521r1;
