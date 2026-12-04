@@ -66,8 +66,16 @@ macro_rules! fiat_define_weierstrass_curve_am3 {
             ///
             /// Faster than the constant-time `*` operator, but its running time depends
             /// on the scalar; only use it when the scalar is public.
+            ///
+            /// Runs in jacobian coordinates, whose a=-3 doubling (3M + 5S) is much
+            /// cheaper than the complete projective one (8M + 3S + 2 multiplications
+            /// by `b`). Since this path is variable time anyway, the exceptional cases
+            /// of the jacobian addition are handled by branching rather than by the
+            /// complete formulas. The two conversions cost a handful of
+            /// multiplications.
             pub fn mul_vartime(&self, other: &Scalar) -> Self {
-                Point(self.0.scale_am3::<Curve>(&other.to_bytes()))
+                let p = $crate::curve::jacobian::Point::<$FE>::from_projective(&self.0);
+                Point(p.scale_am3::<Curve>(&other.to_bytes()).to_projective())
             }
         }
 

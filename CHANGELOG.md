@@ -100,6 +100,10 @@
 - **All curves**: every field now exposes both inversions, `inverse_fermat` and
   `inverse_safegcd`, and `inverse` is whichever of the two is faster for that
   field.
+- **a=-3 Weierstrass curves** (p192r1, p224r1, p256r1, p384r1, p521r1, sm2, …):
+  `Point::mul_vartime` runs in jacobian coordinates, whose doubling is much
+  cheaper than the complete projective one: 1.37x (p256r1) to 1.66x (p521r1)
+  faster, and ECDSA verify 1.29x faster on p384r1.
 - **p384r1**: the base field multiplication and squaring are hand-written for
   p = 2^384 - 2^128 - 2^96 + 2^32 - 1 instead of using the generic fiat-crypto
   ones (1.6x / 1.9x faster; 1.3x to 1.45x on point operations, scalar

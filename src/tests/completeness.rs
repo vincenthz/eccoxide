@@ -94,6 +94,28 @@ macro_rules! test_completeness {
             }
 
             #[test]
+            fn vartime_non_generator_inputs() {
+                // `mul_vartime` may convert to another coordinate system
+                // internally: check it on a point whose Z is not 1, on the
+                // point at infinity, and on scalars next to the group order,
+                // whose last additions hit the doubling (q == P) and the
+                // opposite (q == -P) exceptional cases.
+                let g = Point::GENERATOR;
+                let p = &(&g + &g) + &g; // 3G, with a non-trivial Z
+                let one = Scalar::from_u64(1);
+                // 0, 1, 2, 3, 7 and -1, -2, -3, -7 (that is n-1, n-2, ...)
+                let small = [0u64, 1, 2, 3, 7].map(Scalar::from_u64);
+                let near_order = [1u64, 2, 3, 7].map(|v| -Scalar::from_u64(v));
+                for k in small.iter().chain(near_order.iter()) {
+                    assert_eq!(&p * k, p.mul_vartime(k), "mismatch for k = {:?}", k);
+                    assert_eq!(&g * k, g.mul_vartime(k), "mismatch for k = {:?}", k);
+                    assert_eq!(Point::INFINITY.mul_vartime(k), Point::INFINITY);
+                }
+                // (n-1)·P + P = infinity, through the vartime path
+                assert_eq!(&p.mul_vartime(&-one) + &p, Point::INFINITY);
+            }
+
+            #[test]
             fn mul_base_matches_generic() {
                 // the fixed-base comb (mul_base) must agree with the general
                 // variable-base scalar multiplication of the generator. This
