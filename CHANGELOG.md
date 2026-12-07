@@ -40,6 +40,16 @@
   by step, and `expand_message_xmd` with SHA-512 against appendix K.3. The
   constants the RFC does not publish are derived, with the relations they have
   to satisfy asserted, by `sage/hash_to_curve.sage`.
+- **a=-3 Weierstrass curves** (p192r1, p224r1, p256r1, p384r1, p521r1, sm2, …):
+  `Point::mul_vartime` runs in jacobian coordinates, whose doubling is much
+  cheaper than the complete projective one: 1.37x (p256r1) to 1.66x (p521r1)
+  faster, and ECDSA verify 1.29x faster on p384r1.
+- **p384r1**: the base field multiplication and squaring are hand-written for
+  p = 2^384 - 2^128 - 2^96 + 2^32 - 1 instead of using the generic fiat-crypto
+  ones (1.6x / 1.9x faster; 1.3x to 1.45x on point operations, scalar
+  multiplication and ECDSA). Enabled by the `p384r1-optimised` feature, itself
+  enabled by `p384r1`; without it the fiat-crypto ones are used.
+- Safegcd: use Choice/CtSelect instead of hand-rolled masking
 
 ## 0.5.1 - 2026-10-09
 
@@ -100,15 +110,6 @@
 - **All curves**: every field now exposes both inversions, `inverse_fermat` and
   `inverse_safegcd`, and `inverse` is whichever of the two is faster for that
   field.
-- **a=-3 Weierstrass curves** (p192r1, p224r1, p256r1, p384r1, p521r1, sm2, …):
-  `Point::mul_vartime` runs in jacobian coordinates, whose doubling is much
-  cheaper than the complete projective one: 1.37x (p256r1) to 1.66x (p521r1)
-  faster, and ECDSA verify 1.29x faster on p384r1.
-- **p384r1**: the base field multiplication and squaring are hand-written for
-  p = 2^384 - 2^128 - 2^96 + 2^32 - 1 instead of using the generic fiat-crypto
-  ones (1.6x / 1.9x faster; 1.3x to 1.45x on point operations, scalar
-  multiplication and ECDSA). Enabled by the `p384r1-optimised` feature, itself
-  enabled by `p384r1`; without it the fiat-crypto ones are used.
 - **p256r1**: optimised the base field multiplication and squaring are hand-written for
   p = 2^256 - 2^224 + 2^192 + 2^96 - 1 instead of using the generic fiat-crypto
   ones. This is only enabled when `p256r1-optimised` feature is enabled, when
