@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 - 2026-12-07
 
 - **no_std**: the crate is `no_std` and no longer depends on `alloc` (apart from tests)
 - **Weierstrass curves**: the variable-time wNAF recoding reads its windows
