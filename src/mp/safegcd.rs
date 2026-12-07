@@ -42,7 +42,7 @@
 //! the batch count depends only on the modulus, and every data-dependent
 //! choice is a mask, never a branch.
 
-use crate::mp::ct::{Choice, CtZero};
+use crate::mp::ct::{Choice, CtSelect, CtZero};
 
 /// Number of divsteps performed per batch.
 ///
@@ -194,22 +194,22 @@ fn mul_add_into<const L: usize, const S: usize>(acc: &mut [u64; S], s: u64, x: &
 /// is allowed to be `m` on the way out (when `x` was zero), which the callers'
 /// bounds account for.
 fn split_sign<const L: usize>(s: i64, x: &[u64; L], m: &[u64; L]) -> (u64, [u64; L]) {
-    let neg = ((s >> 63) as u64) & 1;
-    let mask = 0u64.wrapping_sub(neg);
-    let abs = ((s ^ mask as i64).wrapping_sub(mask as i64)) as u64;
+    let neg = Choice((s as u64) >> 63);
+    let abs = u64::ct_select(neg, &(s as u64).wrapping_neg(), &(s as u64));
 
-    let mut out = [0u64; L];
+    // m - x, computed unconditionally so the selection below stays branch-free
+    let mut mx = [0u64; L];
     let mut borrow: u128 = 0;
     let mut i = 0;
     while i < L {
         let t = (m[i] as u128)
             .wrapping_sub(x[i] as u128)
             .wrapping_sub(borrow);
-        out[i] = (t as u64 & mask) | (x[i] & !mask);
+        mx[i] = t as u64;
         borrow = (t >> 64) & 1;
         i += 1;
     }
-    (abs, out)
+    (abs, <[u64; L]>::ct_select(neg, &mx, x))
 }
 
 /// `(p * v + q * r) / 2^BATCH  (mod m)`, for `v` and `r` in `[0, m]`.
