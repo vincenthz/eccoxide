@@ -54,6 +54,8 @@ pub mod p384_64;
 #[cfg(feature = "p384r1")]
 pub mod p384_scalar_64;
 #[cfg(feature = "curve448")]
+pub mod p448_scalar_64;
+#[cfg(feature = "curve448")]
 pub mod p448_solinas_64;
 #[cfg(feature = "p521r1")]
 pub mod p521_64;

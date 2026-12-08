@@ -3,27 +3,31 @@
 //! This module provides, for the curve commonly known as "curve448":
 //!
 //! * [`FieldElement`]: an element of the base field Fp, p = 2^448 - 2^224 - 1
+//! * [`Scalar`]: an element of the scalar field of prime order
+//!   q = 2^446 - 13818066809895115352007386748515426880336692474882178609894547503885,
+//!   the order of the edwards448 base point
 //! * [`MontgomeryPoint`]: an x-only point on the Montgomery curve
 //!   `B·y^2 = x^3 + A·x^2 + x` (with A = 156326, B = 1), with the
 //!   constant-time Montgomery ladder used by X448
 //!
-//! The base field uses the fiat-crypto unsaturated-solinas backend, in the same
-//! fashion as the curves in [`crate::curve::sec2`]. Like curve25519, the wire
-//! byte order is little-endian.
+//! The base field uses the fiat-crypto unsaturated-solinas backend and the
+//! scalar field the word-by-word Montgomery one, in the same fashion as the
+//! curves in [`crate::curve::sec2`]. Like curve25519, the wire byte order is
+//! little-endian.
 //!
-//! Note: there is no scalar field type here. X448 multiplies by the clamped
-//! scalar integer directly (not reduced modulo the group order), so it consumes
-//! raw scalar bytes; a reduced [`Scalar`](crate::curve::curve25519::Scalar)-style
-//! type would only be needed for a signature scheme (Ed448), which is not
-//! provided.
+//! Note: X448 multiplies by the clamped scalar integer directly (not reduced
+//! modulo the group order), so it consumes raw scalar bytes rather than a
+//! [`Scalar`].
 
+use crate::curve::fiat::p448_scalar_64::*;
 use crate::curve::fiat::p448_solinas_64::*;
 use crate::curve::field::{Field, FieldSqrt, Sign};
 use crate::curve::montgomery::{MontgomeryCurve, MontgomeryCurveB1};
 use crate::mp::ct::{Choice, CtEqual, CtOption, CtZero};
-use crate::{fiat_field_solinas_impl, fiat_field_sqrt_define};
+use crate::{fiat_field_montgomery_impl, fiat_field_solinas_impl, fiat_field_sqrt_define};
 
 const FE_LIMBS_SIZE: usize = 8;
+const GM_LIMBS_SIZE: usize = 7;
 
 /// p = 2^448 - 2^224 - 1 (big-endian)
 const P_BYTES: [u8; 56] = [
@@ -31,6 +35,18 @@ const P_BYTES: [u8; 56] = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+];
+
+/// q = 2^446 - 13818066809895115352007386748515426880336692474882178609894547503885
+/// (big-endian 64-bit limbs)
+const ORDER_LIMBS: [u64; GM_LIMBS_SIZE] = [
+    0x3fffffffffffffff,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+    0xffffffff7cca23e9,
+    0xc44edb49aed63690,
+    0x216cc2728dc58f55,
+    0x2378c292ab5844f3,
 ];
 
 // ***********************************************************************
@@ -199,6 +215,119 @@ impl FieldElement {
     }
 }
 fiat_field_sqrt_define!(FieldElement);
+
+// ***********************************************************************
+// Scalar field (order of the edwards448 base point)
+// ***********************************************************************
+
+fiat_field_montgomery_impl!(
+    #[doc = "Element of the scalar field of prime order q = 2^446 - 13818066809895115352007386748515426880336692474882178609894547503885"]
+    Scalar,
+    446,
+    ORDER_LIMBS,
+    GM_LIMBS_SIZE,
+    fiat_p448_scalar_non_montgomery_domain_field_element,
+    fiat_p448_scalar_nonzero,
+    fiat_p448_scalar_add,
+    fiat_p448_scalar_sub,
+    fiat_p448_scalar_mul,
+    fiat_p448_scalar_square,
+    fiat_p448_scalar_opp,
+    fiat_p448_scalar_to_bytes,
+    fiat_p448_scalar_from_bytes,
+    fiat_p448_scalar_montgomery_domain_field_element,
+    fiat_p448_scalar_to_montgomery,
+    fiat_p448_scalar_from_montgomery,
+    fiat_p448_scalar_selectznz,
+    fiat_p448_scalar_msat,
+    fiat_p448_scalar_divstep,
+    fiat_p448_scalar_divstep_precomp,
+    le
+);
+
+/// q - 2 (big-endian), the exponent for the Fermat scalar inversion
+const ORDER_M2_BYTES: [u8; 56] = [
+    0x3f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7c, 0xca, 0x23, 0xe9,
+    0xc4, 0x4e, 0xdb, 0x49, 0xae, 0xd6, 0x36, 0x90, 0x21, 0x6c, 0xc2, 0x72, 0x8d, 0xc5, 0x8f, 0x55,
+    0x23, 0x78, 0xc2, 0x92, 0xab, 0x58, 0x44, 0xf1,
+];
+
+impl Scalar {
+    /// Get the multiplicative inverse.
+    ///
+    /// Note that 0 doesn't have a multiplicative inverse and will result in a panic
+    pub fn inverse(&self) -> Self {
+        self.inverse_safegcd()
+    }
+
+    /// Get the multiplicative inverse, computed as `self^(q-2)` (Fermat) using a
+    /// fixed 4-bit window over the constant exponent `q-2`.
+    ///
+    /// Note that 0 doesn't have a multiplicative inverse and will result in a panic.
+    pub fn inverse_fermat(&self) -> Self {
+        assert!(!self.is_zero());
+
+        // table[i] = self^i for i in 0..16
+        let mut table: [Scalar; 16] = core::array::from_fn(|_| Scalar::one());
+        table[1] = self.clone();
+        for i in 2..16 {
+            table[i] = &table[i - 1] * self;
+        }
+
+        // MSB-first windowed square-and-multiply over the bytes of q-2; the
+        // exponent is a public constant so the control flow leaks nothing.
+        let mut acc = Scalar::one();
+        let mut started = false;
+        for &byte in ORDER_M2_BYTES.iter() {
+            for &nibble in &[byte >> 4, byte & 0x0f] {
+                if started {
+                    acc = acc.square_rep(4);
+                }
+                if nibble != 0 {
+                    acc = if started {
+                        &acc * &table[nibble as usize]
+                    } else {
+                        table[nibble as usize].clone()
+                    };
+                    started = true;
+                }
+            }
+        }
+        acc
+    }
+
+    /// Reduce a little-endian integer of any (public) byte length modulo q.
+    ///
+    /// Unlike [`Self::init_from_wide_bytes_le`], which takes exactly twice
+    /// [`Self::SIZE_BYTES`], the length is free: Ed448 (RFC 8032) reduces the
+    /// 114-byte SHAKE256 digests modulo q, and its secret scalar is a 57-byte
+    /// buffer.
+    ///
+    /// This runs in constant time with respect to the content of `bytes`.
+    pub fn init_from_bytes_mod_order_le<const N: usize>(bytes: &[u8; N]) -> Self {
+        if N == 0 {
+            return Self::zero();
+        }
+        let mut be = *bytes;
+        be.reverse();
+        // Horner's method over digits of half a scalar (see
+        // `init_from_wide_bytes_be`), leading with the short digit if any.
+        let width = Self::WIDE_DIGIT_BYTES;
+        let lead = match N % width {
+            0 => width,
+            rest => rest,
+        };
+        let mut acc = Self::from_wide_digit_be(&be[..lead]);
+        let mut at = lead;
+        while at < N {
+            acc =
+                &(&acc * &Self::WIDE_DIGIT_RADIX) + &Self::from_wide_digit_be(&be[at..at + width]);
+            at += width;
+        }
+        acc
+    }
+}
 
 // ***********************************************************************
 // Curve448 Montgomery form: B y^2 = x^3 + A x^2 + x , with A = 156326, B = 1
@@ -420,6 +549,90 @@ mod tests {
         fiat_field_unittest!(FieldElement);
         crate::fiat_field_safegcd_unittest!(FieldElement);
         fiat_field_sqrt_unittest!(FieldElement);
+    }
+
+    mod sc {
+        use super::super::Scalar;
+        use crate::fiat_field_unittest;
+        fiat_field_unittest!(Scalar);
+        crate::fiat_field_safegcd_unittest!(Scalar);
+
+        // q - 1, little-endian
+        fn order_m1_le() -> [u8; 56] {
+            let mut le = super::super::ORDER_M2_BYTES;
+            le.reverse();
+            le[0] += 1;
+            le
+        }
+
+        #[test]
+        fn order_wraps() {
+            // -1 encodes as q - 1, and ℓ - 1 + 1 wraps to zero
+            assert_eq!((-&Scalar::one()).to_bytes_le(), order_m1_le());
+            let m1 = Scalar::from_bytes_le(&order_m1_le()).expect("q - 1 is canonical");
+            assert!((&m1 + &Scalar::one()).is_zero());
+            // q itself is not a canonical encoding
+            let mut l = order_m1_le();
+            l[0] += 1;
+            assert!(Scalar::from_bytes_le(&l).is_none());
+        }
+
+        #[test]
+        fn fermat_matches_safegcd() {
+            for k in [1u64, 2, 3, 0xdead_beef, u64::MAX] {
+                let s = Scalar::from_u64(k);
+                assert_eq!(s.inverse_fermat(), s.inverse_safegcd());
+                assert_eq!(&s * &s.inverse(), Scalar::one());
+            }
+            let m1 = -&Scalar::one();
+            assert_eq!(m1.inverse_fermat(), m1);
+        }
+
+        #[test]
+        fn mod_order_matches_wide() {
+            let wide: [u8; 112] =
+                core::array::from_fn(|i| (i as u8).wrapping_mul(13).wrapping_add(1));
+            assert_eq!(
+                Scalar::init_from_bytes_mod_order_le(&wide),
+                Scalar::init_from_wide_bytes_le(wide)
+            );
+            let short: [u8; 9] = [5, 0, 0, 0, 0, 0, 0, 0, 1];
+            assert_eq!(
+                Scalar::init_from_bytes_mod_order_le(&short),
+                &Scalar::from_u64(5) + &Scalar::from_u64(1 << 32).square()
+            );
+            assert!(Scalar::init_from_bytes_mod_order_le(&[0u8; 0]).is_zero());
+            assert!(Scalar::init_from_bytes_mod_order_le(&[0u8; 114]).is_zero());
+        }
+
+        #[test]
+        fn mod_order_114_bytes() {
+            // reference values computed with python big integers
+            let input: [u8; 114] =
+                core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(3));
+            let expected: [u8; 56] = [
+                0xd2, 0x23, 0xe9, 0xb4, 0xe9, 0x31, 0xc9, 0xa7, 0xd0, 0x39, 0x0c, 0x1c, 0x6f, 0x99,
+                0xed, 0x67, 0xdd, 0x26, 0x49, 0x81, 0xb2, 0xb3, 0x0c, 0x07, 0x6f, 0x76, 0x31, 0xd0,
+                0x04, 0x4c, 0x3b, 0xbe, 0xb2, 0x2b, 0x54, 0x63, 0xc6, 0x88, 0x19, 0x21, 0xa2, 0x16,
+                0x2e, 0x9d, 0x33, 0xab, 0xe8, 0x78, 0xfb, 0x4d, 0xc7, 0x8f, 0xe8, 0x8b, 0xb8, 0x33,
+            ];
+            assert_eq!(
+                Scalar::init_from_bytes_mod_order_le(&input).to_bytes_le(),
+                expected
+            );
+
+            // (2^912 - 1) mod q
+            let expected_ff: [u8; 56] = [
+                0x81, 0xde, 0xe7, 0x31, 0xa9, 0x3f, 0x88, 0x11, 0x2e, 0x1d, 0xad, 0x87, 0x07, 0x16,
+                0x0f, 0x80, 0x29, 0x3e, 0xa6, 0x37, 0xfb, 0x19, 0xe3, 0x20, 0xc5, 0xb6, 0x24, 0xbb,
+                0x85, 0xc9, 0x72, 0xcf, 0x17, 0xae, 0x44, 0x7c, 0xc4, 0xa3, 0x4b, 0xc1, 0x9c, 0x1a,
+                0xaf, 0x70, 0xd0, 0xe4, 0xb7, 0xbc, 0x52, 0x20, 0x29, 0xb7, 0x23, 0xf8, 0x39, 0x29,
+            ];
+            assert_eq!(
+                Scalar::init_from_bytes_mod_order_le(&[0xffu8; 114]).to_bytes_le(),
+                expected_ff
+            );
+        }
     }
 
     mod curve {

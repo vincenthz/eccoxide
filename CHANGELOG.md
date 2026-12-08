@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **curve448**: `Scalar`, the scalar field of prime order
+  2^446 - 13818066809895115352007386748515426880336692474882178609894547503885
+  using fiat-crypto word-by-word Montgomery backend
+
 ## 0.6.0 - 2026-12-07
 
 - **no_std**: the crate is `no_std` and no longer depends on `alloc` (apart from tests)
