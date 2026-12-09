@@ -24,6 +24,16 @@
   the point decompression use a dedicated addition chain for
   `x^((p-3)/4)` (445 squarings, 12 multiplications) instead of a generic
   windowed exponentiation
+- **edwards448**: `curve448::PrecomputedPoint`, a point with a width-7 table of
+  its odd multiples, for repeated variable-time `scale_vartime` and
+  `double_scalar_mul_base_vartime`
+- **ed448**: `PublicKey::precompute` / `PrecomputedPublicKey`, verifying many
+  signatures (any variant or context) under one key with the key decoded and
+  its table built once
+- **curve448**: the fiat-crypto field backend gains `carry_scmul_39082` and
+  `carry_scmul_39081`: the X448 ladder multiplies by `(A+2)/4` and the
+  edwards448 addition by `d = -39081` with them instead of a general field
+  multiplication (~10% faster X448 and edwards448 point addition)
 
 ## 0.6.0 - 2026-12-07
 

@@ -81,8 +81,6 @@ refactor:
 
 * [ ] consider the decaf approach: compute on the 4-isogenous twisted (`a = -1`)
   curve, whose addition is cheaper
-* [ ] `PrecomputedPoint` for repeated verification under one public key, as
-  edwards25519 has, and the matching `ed448::PrecomputedPublicKey`
 
 ## curve25519 / edwards25519 (performance)
 

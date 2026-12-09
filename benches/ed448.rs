@@ -1,4 +1,5 @@
-//! Divan micro-benchmarks for Ed448 signatures (RFC 8032).
+//! Divan micro-benchmarks for Ed448 signatures (RFC 8032), the plain
+//! verification against the precomputed one (`PrecomputedPublicKey`).
 //!
 //! Run with:
 //!
@@ -48,4 +49,27 @@ fn verify(bencher: divan::Bencher) {
     let sig = kp.sign(MESSAGE);
     bencher
         .bench(|| divan::black_box(&pk).verify(divan::black_box(MESSAGE), divan::black_box(&sig)));
+}
+
+/// Verifying with the per-key precomputation already done, which is what
+/// verifying many signatures under one key amortises down to.
+#[cfg(feature = "ed448")]
+#[divan::bench]
+fn verify_precomputed(bencher: divan::Bencher) {
+    use eccoxide::protocol::ed448::Keypair;
+    let kp = Keypair::from_seed(SEED);
+    let pk = kp.public().precompute().expect("a key we just derived");
+    let sig = kp.sign(MESSAGE);
+    bencher
+        .bench(|| divan::black_box(&pk).verify(divan::black_box(MESSAGE), divan::black_box(&sig)));
+}
+
+/// Building the precomputation: one point decompression and one table of 32
+/// odd multiples normalised with a single field inversion.
+#[cfg(feature = "ed448")]
+#[divan::bench]
+fn precompute(bencher: divan::Bencher) {
+    use eccoxide::protocol::ed448::Keypair;
+    let pk = Keypair::from_seed(SEED).public().clone();
+    bencher.bench(|| divan::black_box(&pk).precompute().unwrap());
 }

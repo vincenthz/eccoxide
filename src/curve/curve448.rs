@@ -420,10 +420,9 @@ pub struct MontgomeryPoint {
 // loose/tight domains rather than through `FieldElement`'s operators:
 // `carry_mul` and `carry_square` take *loose* inputs and every add/sub below
 // feeds straight into one of them, so the `carry` the tight-only wrappers
-// append to each add/sub is pure overhead here and is skipped.
-//
-// Unlike curve25519, the multiplication by `(A+2)/4 = 39082` stays a general
-// field multiplication: the p448 backend carries no `carry_scmul_39082` yet.
+// append to each add/sub is pure overhead here and is skipped. The
+// multiplication by `(A+2)/4 = 39082` uses the dedicated small-constant
+// routine `carry_scmul_39082` instead of a general field multiplication.
 
 type Tight = fiat_p448_tight_field_element;
 type Loose = fiat_p448_loose_field_element;
@@ -468,12 +467,36 @@ fn fe_square(a: &Loose) -> Tight {
     out
 }
 
+/// `39082 * a`, i.e. `A24 * a`: loose operand to a tight (carried) result.
+///
+/// The backend hardcodes the constant; `ladder_a24_matches_curve_parameter` in
+/// the tests below pins it to [`MontgomeryCurve::A24`].
+#[inline(always)]
+fn fe_mul_a24(a: &Loose) -> Tight {
+    let mut out = TIGHT_ZERO;
+    fiat_p448_carry_scmul_39082(&mut out, a);
+    out
+}
+
 /// Widen a tight element into the loose domain (a relabelling, not arithmetic).
 #[inline(always)]
 fn fe_relax(a: &Tight) -> Loose {
     let mut out = LOOSE_ZERO;
     fiat_p448_relax(&mut out, a);
     out
+}
+
+impl FieldElement {
+    /// `-d * self`, that is `39081 * self`, with the dedicated small-constant
+    /// routine `carry_scmul_39081` rather than a general multiplication by
+    /// [`EdCurve::D`] (`d = -39081`); `mul_neg_d_matches_curve_parameter` in
+    /// the tests pins the constant.
+    #[inline]
+    fn mul_neg_d(&self) -> FieldElement {
+        let mut out = TIGHT_ZERO;
+        fiat_p448_carry_scmul_39081(&mut out, &fe_relax(&self.0));
+        FieldElement(out)
+    }
 }
 
 /// Constant-time conditional swap of two tight field elements.
@@ -494,8 +517,6 @@ fn cswap(swap: fiat_p448_u1, a: &mut Tight, b: &mut Tight) {
 /// The inversion turning `(X:Z)` into an affine u is left to the caller, so the
 /// intermediate results of a chain of ladders never round-trip through it.
 fn ladder(base_u: &FieldElement, k_be: &[u8]) -> (FieldElement, FieldElement) {
-    let a24_tight = <Curve as MontgomeryCurve>::A24;
-    let a24 = fe_relax(&a24_tight.0);
     let x1 = fe_relax(&base_u.0);
     let mut x2 = TIGHT_ONE;
     let mut z2 = TIGHT_ZERO;
@@ -526,7 +547,7 @@ fn ladder(base_u: &FieldElement, k_be: &[u8]) -> (FieldElement, FieldElement) {
             x3 = fe_square(&fe_add(&da, &cb));
             z3 = fe_mul(&x1, &fe_relax(&fe_square(&fe_sub(&da, &cb))));
             x2 = fe_mul(&fe_relax(&aa), &fe_relax(&bb));
-            z2 = fe_mul(&e, &fe_add(&bb, &fe_mul(&a24, &e)));
+            z2 = fe_mul(&e, &fe_add(&bb, &fe_mul_a24(&e)));
         }
     }
     cswap(prev, &mut x2, &mut x3);
@@ -724,7 +745,9 @@ fn add_wnaf_multiple(q: &Point, table: &[Point; WNAF_LEN], digit: i8) -> Point {
 /// Unlike the edwards25519 "niels" form, `y - x` and `y + x` would not do:
 /// for `a = 1` the addition needs `X1*x2` and `Y1*y2` apart, as their
 /// difference.
-#[cfg(feature = "table")]
+///
+/// The generator tables (with the `table` feature) and [`PrecomputedPoint`]
+/// hold their entries in this form.
 #[derive(Clone)]
 struct CachedPointAffine {
     x: FieldElement,
@@ -732,7 +755,6 @@ struct CachedPointAffine {
     td: FieldElement,
 }
 
-#[cfg(feature = "table")]
 impl CachedPointAffine {
     /// The neutral element `(0, 1)`, with `d*x*y` zero.
     const IDENTITY: Self = CachedPointAffine {
@@ -754,6 +776,7 @@ impl CachedPointAffine {
 
     /// Select between this point and its opposite in constant time: negating
     /// a point negates `x` and `d*x*y`.
+    #[cfg(feature = "table")]
     fn ct_negate(&self, negate: Choice) -> Self {
         CachedPointAffine {
             x: FieldElement::ct_select(negate, &-&self.x, &self.x),
@@ -840,7 +863,6 @@ static GENERATOR_WNAF: [CachedPointAffine; WNAF_LEN_BASE] = {
 
 /// Add `digit * B` to `q`, where `table` holds the odd multiples of `B` in
 /// affine cached form and `digit` is a non-zero wNAF digit.
-#[cfg(feature = "table")]
 #[inline]
 fn add_wnaf_multiple_affine(q: &Point, table: &[CachedPointAffine], digit: i8) -> Point {
     let entry = &table[(digit.unsigned_abs() >> 1) as usize];
@@ -849,6 +871,127 @@ fn add_wnaf_multiple_affine(q: &Point, table: &[CachedPointAffine], digit: i8) -
     } else {
         q.sub_cached_affine(entry)
     }
+}
+
+/// Signed window width used with a [`PrecomputedPoint`] table: built once and
+/// reused, it can afford a wider window than [`WNAF_W`], one non-zero digit
+/// in 8 instead of one in 6, for `2^5 = 32` stored points.
+const WNAF_W_PRECOMP: u32 = 7;
+
+/// Number of odd multiples a width-[`WNAF_W_PRECOMP`] recoding reads.
+const WNAF_LEN_PRECOMP: usize = 1 << (WNAF_W_PRECOMP - 2);
+
+/// The odd multiples `P, 3P, 5P, …` of `p` in affine cached form.
+///
+/// The multiples are computed in projective coordinates, then normalised to
+/// `Z = 1` together with a single field inversion (Montgomery's trick), which
+/// is worth it for a table built once and read many times.
+fn odd_multiples_affine<const N: usize>(p: &Point) -> [CachedPointAffine; N] {
+    const ONE: FieldElement = FieldElement::one();
+
+    let p2 = p.double();
+    let mut points = [Point::IDENTITY; N];
+    let mut cur = p.clone();
+    for (i, slot) in points.iter_mut().enumerate() {
+        if i > 0 {
+            cur = &cur + &p2;
+        }
+        *slot = cur.clone();
+    }
+
+    // prefix[i] = Z_0 * … * Z_i (no Z is ever zero: the formulas are complete)
+    let mut prefix = [ONE; N];
+    let mut acc = ONE;
+    for (point, slot) in points.iter().zip(prefix.iter_mut()) {
+        acc = &acc * &point.z;
+        *slot = acc.clone();
+    }
+
+    // walking down from the top, `running` is `1 / (Z_0 * … * Z_i)`: the
+    // inverse of `Z_i` alone is it times the prefix below, and multiplying
+    // `Z_i` back in leaves the running inverse of the next one down
+    let mut running = acc.inverse();
+    let mut table = [CachedPointAffine::IDENTITY; N];
+    for i in (0..N).rev() {
+        let z_inv = if i == 0 {
+            running.clone()
+        } else {
+            &running * &prefix[i - 1]
+        };
+        running = &running * &points[i].z;
+        let x = &points[i].x * &z_inv;
+        let y = &points[i].y * &z_inv;
+        let td = -&(&x * &y).mul_neg_d();
+        table[i] = CachedPointAffine { x, y, td };
+    }
+    table
+}
+
+/// Variable-time `k * P` from the width-`w` recoding of `k`, where `add_digit`
+/// adds `digit * P` to a point for a non-zero digit.
+fn scale_wnaf_vartime(k: &Scalar, w: u32, add_digit: impl Fn(&Point, i8) -> Point) -> Point {
+    let naf = Wnaf::new(&k.to_bytes_be(), w);
+
+    // `pending` counts the doublings a run of zero digits has accumulated,
+    // applied in one go so that only the last of them computes `T`
+    let mut q = Point::IDENTITY;
+    let mut pending = 0;
+    for i in (0..naf.len()).rev() {
+        pending += 1;
+        let digit = naf.digit(i);
+        if digit != 0 {
+            q = add_digit(&q.double_repeat(pending), digit);
+            pending = 0;
+        }
+    }
+    if pending > 0 {
+        q = q.double_repeat(pending);
+    }
+    q
+}
+
+/// Variable-time `s * B + k * P`, `B` the generator, from the width-`k_w`
+/// recoding of `k`, where `add_k_digit` adds `digit * P` to a point for a
+/// non-zero digit.
+///
+/// With the `table` feature the multiples of `B` come from the generated
+/// width-8 table, otherwise they are computed for a width 5.
+fn double_scalar_mul_base_wnaf_vartime(
+    s: &Scalar,
+    k: &Scalar,
+    k_w: u32,
+    add_k_digit: impl Fn(&Point, i8) -> Point,
+) -> Point {
+    let s_naf = Wnaf::new(&s.to_bytes_be(), WNAF_W_BASE);
+    let k_naf = Wnaf::new(&k.to_bytes_be(), k_w);
+    #[cfg(feature = "table")]
+    let add_base = |q: &Point, digit| add_wnaf_multiple_affine(q, &GENERATOR_WNAF, digit);
+    #[cfg(not(feature = "table"))]
+    let base_table = odd_multiples(&Point::GENERATOR);
+    #[cfg(not(feature = "table"))]
+    let add_base = |q: &Point, digit| add_wnaf_multiple(q, &base_table, digit);
+
+    let mut q = Point::IDENTITY;
+    let mut pending = 0;
+    for i in (0..core::cmp::max(s_naf.len(), k_naf.len())).rev() {
+        pending += 1;
+        let (s_digit, k_digit) = (s_naf.digit(i), k_naf.digit(i));
+        if s_digit == 0 && k_digit == 0 {
+            continue;
+        }
+        q = q.double_repeat(pending);
+        pending = 0;
+        if s_digit != 0 {
+            q = add_base(&q, s_digit);
+        }
+        if k_digit != 0 {
+            q = add_k_digit(&q, k_digit);
+        }
+    }
+    if pending > 0 {
+        q = q.double_repeat(pending);
+    }
+    q
 }
 
 /// The fixed-base comb table for the generator, decoded at compile time from
@@ -915,7 +1058,7 @@ impl Point {
         let xx = x.square();
         let yy = y.square();
         let lhs = &xx + &yy;
-        let rhs = &FieldElement::one() + &(&EdCurve::D * &(&xx * &yy));
+        let rhs = &FieldElement::one() - &(&xx * &yy).mul_neg_d();
         if lhs.ct_eq(&rhs).is_true() {
             Some(Point::from_affine(x, y))
         } else {
@@ -969,11 +1112,13 @@ impl Point {
     pub fn add(&self, other: &Point) -> Point {
         let a = &self.x * &other.x;
         let b = &self.y * &other.y;
-        let c = &(&EdCurve::D * &self.t) * &other.t; // d*T1*T2
+        // the opposite of C = d*T1*T2, as d = -39081 is a small negative
+        // constant: F = D - C and G = D + C swap their signs accordingly
+        let neg_c = &self.t.mul_neg_d() * &other.t;
         let d = &self.z * &other.z;
         let e = &(&(&self.x + &self.y) * &(&other.x + &other.y)) - &(&a + &b);
-        let f = &d - &c;
-        let g = &d + &c;
+        let f = &d + &neg_c;
+        let g = &d - &neg_c;
         let h = &b - &a;
         Point {
             x: &e * &f,
@@ -985,7 +1130,6 @@ impl Point {
 
     /// Complete mixed addition of a [`CachedPointAffine`] (8M): [`Point::add`]
     /// with `Z2 = 1` and `d*T2` read from the table.
-    #[cfg(feature = "table")]
     fn add_cached_affine(&self, other: &CachedPointAffine) -> Point {
         let a = &self.x * &other.x;
         let b = &self.y * &other.y;
@@ -1005,7 +1149,6 @@ impl Point {
     /// Complete mixed *subtraction* of a [`CachedPointAffine`], for the same
     /// price as [`Self::add_cached_affine`]: the addition of `(-x, y, -d*x*y)`,
     /// with the signs folded into the formula.
-    #[cfg(feature = "table")]
     fn sub_cached_affine(&self, other: &CachedPointAffine) -> Point {
         let a = &self.x * &other.x; // the opposite of X1*(-x2)
         let b = &self.y * &other.y;
@@ -1084,25 +1227,8 @@ impl Point {
     ///
     /// Only for a public scalar.
     pub fn scale_vartime(&self, k: &Scalar) -> Point {
-        let naf = Wnaf::new(&k.to_bytes_be(), WNAF_W);
         let table = odd_multiples(self);
-
-        // `pending` counts the doublings a run of zero digits has accumulated,
-        // applied in one go so that only the last of them computes `T`
-        let mut q = Point::IDENTITY;
-        let mut pending = 0;
-        for i in (0..naf.len()).rev() {
-            pending += 1;
-            let digit = naf.digit(i);
-            if digit != 0 {
-                q = add_wnaf_multiple(&q.double_repeat(pending), &table, digit);
-                pending = 0;
-            }
-        }
-        if pending > 0 {
-            q = q.double_repeat(pending);
-        }
-        q
+        scale_wnaf_vartime(k, WNAF_W, |q, digit| add_wnaf_multiple(q, &table, digit))
     }
 
     /// Variable-time double-scalar multiplication `s * B + k * p`, where `B` is
@@ -1114,37 +1240,10 @@ impl Point {
     ///
     /// Only for public scalars.
     pub fn double_scalar_mul_base_vartime(s: &Scalar, k: &Scalar, p: &Point) -> Point {
-        let s_naf = Wnaf::new(&s.to_bytes_be(), WNAF_W_BASE);
-        let k_naf = Wnaf::new(&k.to_bytes_be(), WNAF_W);
-        #[cfg(feature = "table")]
-        let add_base = |q: &Point, digit| add_wnaf_multiple_affine(q, &GENERATOR_WNAF, digit);
-        #[cfg(not(feature = "table"))]
-        let base_table = odd_multiples(&Point::GENERATOR);
-        #[cfg(not(feature = "table"))]
-        let add_base = |q: &Point, digit| add_wnaf_multiple(q, &base_table, digit);
         let p_table = odd_multiples(p);
-
-        let mut q = Point::IDENTITY;
-        let mut pending = 0;
-        for i in (0..core::cmp::max(s_naf.len(), k_naf.len())).rev() {
-            pending += 1;
-            let (s_digit, k_digit) = (s_naf.digit(i), k_naf.digit(i));
-            if s_digit == 0 && k_digit == 0 {
-                continue;
-            }
-            q = q.double_repeat(pending);
-            pending = 0;
-            if s_digit != 0 {
-                q = add_base(&q, s_digit);
-            }
-            if k_digit != 0 {
-                q = add_wnaf_multiple(&q, &p_table, k_digit);
-            }
-        }
-        if pending > 0 {
-            q = q.double_repeat(pending);
-        }
-        q
+        double_scalar_mul_base_wnaf_vartime(s, k, WNAF_W, |q, digit| {
+            add_wnaf_multiple(q, &p_table, digit)
+        })
     }
 
     /// Constant-time fixed-base scalar multiplication: `scalar · B`, where `B`
@@ -1217,7 +1316,7 @@ impl Point {
         let one = FieldElement::one();
         let yy = y.square();
         let u = &yy - &one;
-        let v = &(&EdCurve::D * &yy) - &one;
+        let v = -&(&yy.mul_neg_d() + &one); // d*y^2 - 1
         let x = FieldElement::sqrt_div(&u, &v).into_option()?;
         let want_odd = Choice::from(x_sign == Sign::Negative);
         if x.is_zero() && want_odd.is_true() {
@@ -1328,6 +1427,53 @@ impl Point {
         let x = &x_num * &x_den.inverse();
         let y = &y_num * &y_den.inverse();
         Point::from_coordinate(&x, &y)
+    }
+}
+
+/// A point with the table of its odd multiples precomputed, for multiplying by
+/// the *same* point over and over in variable time.
+///
+/// [`Point::scale_vartime`] and [`Point::double_scalar_mul_base_vartime`]
+/// build a width-5 table of the point they are given and throw it away when
+/// they return. When the point is fixed across many multiplications, for
+/// example a public key verifying many signatures, that table is worth
+/// building once, wider (width 7, 32 points) and normalised to `Z = 1`.
+#[derive(Clone)]
+pub struct PrecomputedPoint {
+    /// the odd multiples `1*P, 3*P, …, (2^(WNAF_W_PRECOMP - 1) - 1)*P`, the
+    /// entry for an odd digit `d` sitting at `table[d >> 1]`
+    table: [CachedPointAffine; WNAF_LEN_PRECOMP],
+}
+
+impl PrecomputedPoint {
+    /// Precompute the odd multiples of `p`.
+    pub fn new(p: &Point) -> Self {
+        PrecomputedPoint {
+            table: odd_multiples_affine::<WNAF_LEN_PRECOMP>(p),
+        }
+    }
+
+    /// Variable-time scalar multiplication `k * P`, `P` being the precomputed
+    /// point. The same as [`Point::scale_vartime`], reading the precomputed
+    /// table instead of building one.
+    ///
+    /// Only for a public scalar.
+    pub fn scale_vartime(&self, k: &Scalar) -> Point {
+        scale_wnaf_vartime(k, WNAF_W_PRECOMP, |q, digit| {
+            add_wnaf_multiple_affine(q, &self.table, digit)
+        })
+    }
+
+    /// Variable-time double-scalar multiplication `s * B + k * P`, where `B` is
+    /// the curve generator and `P` the precomputed point. The same as
+    /// [`Point::double_scalar_mul_base_vartime`], reading the precomputed
+    /// table of `P` instead of building one.
+    ///
+    /// Only for public scalars.
+    pub fn double_scalar_mul_base_vartime(&self, s: &Scalar, k: &Scalar) -> Point {
+        double_scalar_mul_base_wnaf_vartime(s, k, WNAF_W_PRECOMP, |q, digit| {
+            add_wnaf_multiple_affine(q, &self.table, digit)
+        })
     }
 }
 
@@ -1492,6 +1638,33 @@ mod tests {
                 }))
                 .unwrap(),
             ]
+        }
+
+        #[test]
+        fn ladder_a24_matches_curve_parameter() {
+            use super::super::{Curve, fe_mul_a24, fe_relax};
+            use crate::curve::montgomery::MontgomeryCurve;
+            let a24 = <Curve as MontgomeryCurve>::A24;
+            assert_eq!(a24, FieldElement::from_u64(39082));
+            for x in samples()
+                .iter()
+                .chain([FieldElement::from_u64(u64::MAX)].iter())
+            {
+                let got = FieldElement(fe_mul_a24(&fe_relax(&x.0)));
+                assert_eq!(got, &a24 * x);
+            }
+        }
+
+        #[test]
+        fn mul_neg_d_matches_curve_parameter() {
+            use super::super::EdCurve;
+            use crate::curve::edwards::EdwardsCurve;
+            for x in samples()
+                .iter()
+                .chain([FieldElement::from_u64(u64::MAX)].iter())
+            {
+                assert_eq!(x.mul_neg_d(), -&(&EdCurve::D * x));
+            }
         }
 
         #[test]
@@ -2265,6 +2438,52 @@ mod tests {
                     "digit {}",
                     digit
                 );
+            }
+        }
+
+        #[test]
+        fn odd_multiples_affine_matches_odd_multiples() {
+            // the batch-normalised table holds the same points as the
+            // projective one, d*x*y included, which only shows when an entry
+            // is added to something other than the identity
+            let (_, t4) = torsion();
+            for base in [Point::GENERATOR, Point::GENERATOR.scale_bytes(&[11]), t4] {
+                let projective = odd_multiples(&base);
+                let affine = odd_multiples_affine::<WNAF_LEN>(&base);
+                for (i, (a, p)) in affine.iter().zip(projective.iter()).enumerate() {
+                    assert_eq!(Point::IDENTITY.add_cached_affine(a), *p, "entry {}", i);
+                    let g = Point::GENERATOR.double();
+                    assert_eq!(g.add_cached_affine(a), &g + p, "entry {}", i);
+                }
+            }
+        }
+
+        #[test]
+        fn precomputed_point_matches_point() {
+            let (_, t4) = torsion();
+            let bases = [
+                Point::IDENTITY,
+                Point::GENERATOR,
+                Point::GENERATOR.scale(&Scalar::from_u64(0xdead_beef)),
+                &Point::GENERATOR + &t4,
+            ];
+            let zero = Scalar::zero();
+            for base in bases.iter() {
+                let precomputed = PrecomputedPoint::new(base);
+                for k in sample_scalars().iter().chain([zero.clone()].iter()) {
+                    assert_eq!(precomputed.scale_vartime(k), base.scale(k));
+                    for s in sample_scalars() {
+                        assert_eq!(
+                            precomputed.double_scalar_mul_base_vartime(&s, k),
+                            Point::double_scalar_mul_base_vartime(&s, k, base)
+                        );
+                    }
+                }
+                // every digit of the width-7 recoding, positive and negative
+                for k in 0..300u64 {
+                    let k = Scalar::from_u64(k);
+                    assert_eq!(precomputed.scale_vartime(&k), base.scale(&k));
+                }
             }
         }
     }

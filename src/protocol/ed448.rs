@@ -19,6 +19,10 @@
 //! format: 57-byte keys and 114-byte signatures. SHAKE256 is provided by the
 //! `cryptoxide` crate.
 //!
+//! To verify many signatures under one key, [`PublicKey::precompute`] decodes
+//! the key and builds the table of its multiples once: see
+//! [`PrecomputedPublicKey`].
+//!
 //! Verification is the cofactored check `[4][S]B = [4]R + [4][k]A` that RFC
 //! 8032 section 5.2.7 specifies, which accepts any signature the cofactorless
 //! check `[S]B = R + [k]A` accepts, and also the ones whose `R` or `A` carry
@@ -42,7 +46,7 @@
 //! assert!(keypair.public().verify_prehashed(&Context::EMPTY, &digest, &signature));
 //! ```
 
-use crate::curve::curve448::{FieldElement, Point, Scalar};
+use crate::curve::curve448::{FieldElement, Point, PrecomputedPoint, Scalar};
 use crate::curve::field::Sign;
 use cryptoxide::hashing::shake::Shake256;
 
@@ -231,17 +235,18 @@ fn sign(
     sign_with_public(&s, &prefix, &public, variant, context, message)
 }
 
-fn verify(
+/// The verification equation, common to [`PublicKey`] and
+/// [`PrecomputedPublicKey`], which differ in how they reach `-A`.
+///
+/// `lhs` is handed `(S, k)` and must return `[S]B + [k](-A)`.
+fn verify_equation(
     public: &[u8; PUBLIC_KEY_LENGTH],
     variant: Variant,
     context: &Context,
     message: &[u8],
     sig: &[u8; SIGNATURE_LENGTH],
+    lhs: impl FnOnce(&Scalar, &Scalar) -> Point,
 ) -> bool {
-    let a_point = match decode_point(public) {
-        Some(p) => p,
-        None => return false,
-    };
     let mut r_encoded = [0u8; 57];
     r_encoded.copy_from_slice(&sig[..57]);
     let r_point = match decode_point(&r_encoded) {
@@ -258,8 +263,24 @@ fn verify(
 
     // accept iff [4]([S]B - [k]A - R) is the identity. Every value is public,
     // so the two multiplications interleave into one variable-time operation
-    let check = &Point::double_scalar_mul_base_vartime(&big_s, &k, &-&a_point) - &r_point;
+    let check = &lhs(&big_s, &k) - &r_point;
     check.mul_by_cofactor().is_identity()
+}
+
+fn verify(
+    public: &[u8; PUBLIC_KEY_LENGTH],
+    variant: Variant,
+    context: &Context,
+    message: &[u8],
+    sig: &[u8; SIGNATURE_LENGTH],
+) -> bool {
+    let neg_a = match decode_point(public) {
+        Some(p) => -&p,
+        None => return false,
+    };
+    verify_equation(public, variant, context, message, sig, |s, k| {
+        Point::double_scalar_mul_base_vartime(s, k, &neg_a)
+    })
 }
 
 /// An Ed448 secret key: the 57-byte seed from which everything is derived.
@@ -348,6 +369,109 @@ impl PublicKey {
         signature: &Signature,
     ) -> bool {
         verify(&self.0, Variant::Prehashed, context, digest, &signature.0)
+    }
+
+    /// Do the part of verification that depends on the key alone, once, for
+    /// verifying many signatures under this key.
+    ///
+    /// `None` if the key is not a valid point encoding
+    pub fn precompute(&self) -> Option<PrecomputedPublicKey> {
+        PrecomputedPublicKey::new(self)
+    }
+}
+
+/// An Ed448 public key with the per-key half of verification already done.
+///
+/// [`PublicKey::verify`] starts every signature by decompressing the 57 bytes
+/// of the key into a curve point (a field square root), and builds a small
+/// table of the multiples of that point for the double-scalar
+/// multiplication. A `PrecomputedPublicKey` pays for both once, with a wider
+/// table, which makes verifying many signatures under the *same* key faster.
+///
+/// This is a *precomputation*, not batch verification: signatures are still
+/// verified one by one, with exactly the same accept/reject decision as
+/// [`PublicKey`] makes, for every variant and context.
+///
+/// ```
+/// # use eccoxide::protocol::ed448::Keypair;
+/// let keypair = Keypair::from_seed([42u8; 57]);
+/// let messages: [&[u8]; 2] = [b"first", b"second"];
+/// let signatures = messages.map(|m| keypair.sign(m));
+///
+/// let public = keypair.public().precompute().expect("a key we just built");
+/// for (message, signature) in messages.iter().zip(signatures.iter()) {
+///     assert!(public.verify(message, signature));
+/// }
+/// ```
+#[derive(Clone)]
+pub struct PrecomputedPublicKey {
+    /// the key as it sits on the wire: `k = H(dom4 || R || A || PH(M))`
+    /// hashes the encoding, not the point, so the bytes are needed as well as
+    /// the table
+    encoded: [u8; PUBLIC_KEY_LENGTH],
+    /// the multiples of `-A`, the form the verification equation reads
+    neg_multiples: PrecomputedPoint,
+}
+
+impl PrecomputedPublicKey {
+    /// Precompute the verification table of `public`, or `None` if it is not a
+    /// valid point encoding.
+    pub fn new(public: &PublicKey) -> Option<Self> {
+        let a_point = decode_point(&public.0)?;
+        Some(PrecomputedPublicKey {
+            encoded: public.0,
+            neg_multiples: PrecomputedPoint::new(&-&a_point),
+        })
+    }
+
+    /// The public key the precomputation was built from.
+    pub fn public_key(&self) -> PublicKey {
+        PublicKey(self.encoded)
+    }
+
+    pub fn to_bytes(&self) -> [u8; PUBLIC_KEY_LENGTH] {
+        self.encoded
+    }
+
+    /// Verify an Ed448 signature over `message`, made with the empty context,
+    /// accepting exactly what [`PublicKey::verify`] accepts.
+    pub fn verify(&self, message: &[u8], signature: &Signature) -> bool {
+        self.verify_ctx(&Context::EMPTY, message, signature)
+    }
+
+    /// Verify an Ed448 signature over `message`, made under `context`,
+    /// accepting exactly what [`PublicKey::verify_ctx`] accepts.
+    pub fn verify_ctx(&self, context: &Context, message: &[u8], signature: &Signature) -> bool {
+        self.verify_variant(Variant::Pure, context, message, signature)
+    }
+
+    /// Verify an Ed448ph signature over the [`prehash`] digest of a message,
+    /// made under `context`, accepting exactly what
+    /// [`PublicKey::verify_prehashed`] accepts.
+    pub fn verify_prehashed(
+        &self,
+        context: &Context,
+        digest: &[u8; PREHASH_LENGTH],
+        signature: &Signature,
+    ) -> bool {
+        self.verify_variant(Variant::Prehashed, context, digest, signature)
+    }
+
+    fn verify_variant(
+        &self,
+        variant: Variant,
+        context: &Context,
+        message: &[u8],
+        signature: &Signature,
+    ) -> bool {
+        verify_equation(
+            &self.encoded,
+            variant,
+            context,
+            message,
+            &signature.0,
+            |s, k| self.neg_multiples.double_scalar_mul_base_vartime(s, k),
+        )
     }
 }
 
@@ -981,6 +1105,153 @@ mod tests {
         let cofactorless = Point::double_scalar_mul_base_vartime(&big_s, &k, &-&a_point);
         assert!(cofactorless != r_point);
         assert!(PublicKey::from_bytes(public).verify(message, &Signature::from_bytes(sig)));
+    }
+
+    #[test]
+    fn precomputed_verify_matches_rfc_vectors() {
+        for v in ED448_VECTORS.iter().chain(ED448PH_VECTORS.iter()) {
+            let pk = PublicKey::from_bytes(hex(v.public));
+            let sig = Signature::from_bytes(hex(v.signature));
+            let message = hex_vec(v.message);
+            let context_bytes = hex_vec(v.context);
+            let context = Context::new(&context_bytes).unwrap();
+            let precomputed = pk.precompute().expect("RFC public key decodes");
+
+            assert_eq!(precomputed.to_bytes(), pk.to_bytes());
+            assert!(precomputed.public_key() == pk);
+            let digest = prehash(&message);
+            assert_eq!(
+                precomputed.verify_ctx(&context, &message, &sig),
+                pk.verify_ctx(&context, &message, &sig)
+            );
+            assert_eq!(
+                precomputed.verify_prehashed(&context, &digest, &sig),
+                pk.verify_prehashed(&context, &digest, &sig)
+            );
+            // and each vector verifies under its own variant
+            assert!(
+                precomputed.verify_ctx(&context, &message, &sig)
+                    || precomputed.verify_prehashed(&context, &digest, &sig)
+            );
+        }
+    }
+
+    #[test]
+    fn precomputed_verify_agrees_with_plain_verify() {
+        // the same decision on every case, accepted or rejected: the table is
+        // an optimisation, not a different check
+        let keypairs: Vec<Keypair> = [[1u8; 57], [2u8; 57], hex(ED448_VECTORS[1].secret)]
+            .into_iter()
+            .map(Keypair::from_seed)
+            .collect();
+        let foo = Context::new(b"foo").unwrap();
+
+        for kp in keypairs.iter() {
+            let precomputed = kp.public().precompute().expect("derived key decodes");
+            for len in [0usize, 1, 57, 150] {
+                let message: Vec<u8> = (0..len).map(|i| (i * 7 + 5) as u8).collect();
+                let sig = kp.sign(&message);
+
+                let mut cases = alloc::vec![
+                    (message.clone(), sig.to_bytes()),
+                    (alloc::vec![0xaa; len + 1], sig.to_bytes()),
+                ];
+                // damage to R, its sign bit, S, and an S past the group order
+                for (byte, flip) in [(0usize, 1u8), (56, 0x80), (57, 1), (112, 0x40)] {
+                    let mut bad = sig.to_bytes();
+                    bad[byte] ^= flip;
+                    cases.push((message.clone(), bad));
+                }
+
+                for (m, sig_bytes) in cases {
+                    let signature = Signature::from_bytes(sig_bytes);
+                    assert_eq!(
+                        precomputed.verify(&m, &signature),
+                        kp.public().verify(&m, &signature)
+                    );
+                    assert_eq!(
+                        precomputed.verify_ctx(&foo, &m, &signature),
+                        kp.public().verify_ctx(&foo, &m, &signature)
+                    );
+                }
+                assert!(precomputed.verify(&message, &sig));
+
+                // under the wrong keys
+                for other in keypairs.iter() {
+                    let other_precomputed =
+                        other.public().precompute().expect("derived key decodes");
+                    assert_eq!(
+                        other_precomputed.verify(&message, &sig),
+                        other.public().verify(&message, &sig)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn precompute_rejects_what_verify_rejects() {
+        let kp = Keypair::from_seed([9u8; 57]);
+        let message = b"precomputation";
+        let sig = kp.sign(message);
+
+        let mut bad_keys: Vec<[u8; 57]> = alloc::vec![
+            // x = 0 with the sign bit set: a non-canonical encoding
+            {
+                let mut y_one = [0u8; 57];
+                y_one[0] = 1;
+                y_one[56] = 0x80;
+                y_one
+            },
+        ];
+        // strings that are mostly off-curve or non-canonical
+        let mut h = prehash(b"ed448 precompute rejection");
+        for i in 0..32u8 {
+            let mut bytes = [0u8; 57];
+            bytes[..56].copy_from_slice(&h[..56]);
+            bytes[56] = h[56] & 0x80;
+            bad_keys.push(bytes);
+            h = prehash(&[&h[..], &[i]].concat());
+        }
+
+        let mut rejected = 0;
+        for bytes in bad_keys {
+            let pk = PublicKey::from_bytes(bytes);
+            match pk.precompute() {
+                None => {
+                    rejected += 1;
+                    assert!(!pk.verify(message, &sig), "undecodable key still verifies");
+                }
+                Some(precomputed) => {
+                    assert_eq!(precomputed.verify(message, &sig), pk.verify(message, &sig));
+                }
+            }
+        }
+        assert!(rejected > 10, "only {} keys rejected", rejected);
+    }
+
+    #[test]
+    fn precomputed_verification_is_cofactored() {
+        // the torsion signature of `verification_is_cofactored`, through the
+        // precomputed path
+        let seed = [4u8; 57];
+        let message = b"torsion";
+        let (s, prefix) = expand_secret(&seed);
+        let public = encode_point(&Point::mul_base(&s));
+        let t4 = Point::from_coordinate(&FieldElement::one(), &FieldElement::zero()).unwrap();
+        let r = hash_to_scalar(Variant::Pure, &Context::EMPTY, &[&prefix[..], message]);
+        let r_encoded = encode_point(&(&Point::mul_base(&r) + &t4));
+        let k = hash_to_scalar(
+            Variant::Pure,
+            &Context::EMPTY,
+            &[&r_encoded[..], &public[..], message],
+        );
+        let mut sig = [0u8; 114];
+        sig[..57].copy_from_slice(&r_encoded);
+        sig[57..113].copy_from_slice(&(&r + &(&k * &s)).to_bytes_le());
+
+        let precomputed = PublicKey::from_bytes(public).precompute().unwrap();
+        assert!(precomputed.verify(message, &Signature::from_bytes(sig)));
     }
 
     #[test]
