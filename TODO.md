@@ -79,9 +79,6 @@ refactor:
 
 ## edwards448 (performance)
 
-* [ ] a static wNAF table of the generator for `double_scalar_mul_base_vartime`,
-  generated with `sage/comb.sage` behind the `table` feature, in the
-  `CachedPointAffine` form the comb uses
 * [ ] addition chains for `pow_p34` / `sqrt` / `invert_or_zero` instead of
   the generic 4-bit windowed exponentiation
 * [ ] consider the decaf approach: compute on the 4-isogenous twisted (`a = -1`)

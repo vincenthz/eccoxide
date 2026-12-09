@@ -301,10 +301,36 @@ def gen_edwards448(out_dir):
             base = ed_add(base, base)
     lines.append("];")
 
+    # Second table, for the *variable-time* width-w wNAF double-scalar
+    # multiplication of the Ed448 verification: the odd multiples
+    # 1*G, 3*G, ..., (2^(w-1) - 1)*G, in the same (x, y, d*x*y) form.
+    wnaf_w = 8
+    wnaf_len = 1 << (wnaf_w - 2)
+
+    lines.append("")
+    lines.append("/// Width of the signed window (wNAF) the table below serves.")
+    lines.append("pub const WNAF_BASE_W: u32 = %d;" % wnaf_w)
+    lines.append("")
+    lines.append("/// Odd multiples of the generator for the variable-time width-`WNAF_BASE_W`")
+    lines.append("/// wNAF: `WNAF_BASE_TABLE[i]` is `(2*i + 1) * G`, as the three values")
+    lines.append("/// `(x, y, d*x*y)` that the complete `a = 1` addition formula reads from its")
+    lines.append("/// right-hand operand, each little-endian over 56 bytes. `z` is 1 for every")
+    lines.append("/// entry and is therefore not stored.")
+    lines.append("pub const WNAF_BASE_TABLE: [([u8; 56], [u8; 56], [u8; 56]); 1 << (WNAF_BASE_W - 2)] = [")
+    dbl = ed_add((gx, gy), (gx, gy))  # 2*G
+    acc = (gx, gy)  # 1*G
+    for i in range(wnaf_len):
+        if i > 0:
+            acc = ed_add(acc, dbl)
+        x, y = acc
+        lines.append("    (%s, %s, %s)," % (coord(x), coord(y), coord(d * x % p * y)))
+    lines.append("];")
+
     path = os.path.join(out_dir, "curve448.rs")
     with open(path, "w") as f:
         f.write("\n".join(lines) + "\n")
-    print("%-8s field=56B windows=%3d -> %s" % ("448", windows, path))
+    print("%-8s field=56B windows=%3d wnaf=%d(w=%d) -> %s"
+          % ("448", windows, wnaf_len, wnaf_w, path))
 
 
 def gen_jubjub(out_dir):

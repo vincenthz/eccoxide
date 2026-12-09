@@ -17,6 +17,9 @@
 - **edwards448**: with the `table` feature, `Point::mul_base` uses a
   precomputed signed 4-bit comb of the generator (~3.8x faster), and so do
   Ed448 key generation and signing
+- **edwards448**: with the `table` feature, `double_scalar_mul_base_vartime`
+  reads the generator's multiples from a precomputed width-8 wNAF table
+  (~10% faster Ed448 verification)
 
 ## 0.6.0 - 2026-12-07
 
