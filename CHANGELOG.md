@@ -14,6 +14,9 @@
 - **ed448**: Ed448 and Ed448ph signatures (RFC 8032) with contexts, in
   `protocol::ed448` behind the `ed448` feature (part of `protocols`), pulling
   cryptoxide for SHAKE256
+- **edwards448**: with the `table` feature, `Point::mul_base` uses a
+  precomputed signed 4-bit comb of the generator (~3.8x faster), and so do
+  Ed448 key generation and signing
 
 ## 0.6.0 - 2026-12-07
 

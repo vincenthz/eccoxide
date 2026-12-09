@@ -79,11 +79,9 @@ refactor:
 
 ## edwards448 (performance)
 
-* [ ] fixed-base comb table for `Point::mul_base` (currently `GENERATOR.scale`),
-  and a static wNAF table of the generator for `double_scalar_mul_base_vartime`,
-  generated with `sage/comb.sage` behind the `table` feature
-* [ ] cached operand forms for the table entries (`d*T` precomputed, affine
-  `Z = 1`), saving one or two of the 9 multiplications of each addition
+* [ ] a static wNAF table of the generator for `double_scalar_mul_base_vartime`,
+  generated with `sage/comb.sage` behind the `table` feature, in the
+  `CachedPointAffine` form the comb uses
 * [ ] addition chains for `pow_p34` / `sqrt` / `invert_or_zero` instead of
   the generic 4-bit windowed exponentiation
 * [ ] consider the decaf approach: compute on the 4-isogenous twisted (`a = -1`)

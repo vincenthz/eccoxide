@@ -19,3 +19,6 @@ pub mod curve25519;
 
 #[cfg(all(feature = "curve25519", feature = "hash-to-curve"))]
 pub mod curve25519_h2c;
+
+#[cfg(all(feature = "curve448", feature = "table"))]
+pub mod curve448;
