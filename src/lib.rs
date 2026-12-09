@@ -69,6 +69,7 @@ pub mod params;
     feature = "x25519",
     feature = "ed25519",
     feature = "x448",
+    feature = "ed448",
     feature = "ecdsa"
 ))]
 pub mod protocol;

@@ -126,6 +126,12 @@ mod tests {
         group_laws::<crate::curve::curve25519::Point>()
     }
 
+    #[cfg(feature = "curve448")]
+    #[test]
+    fn edwards448() {
+        group_laws::<crate::curve::curve448::Point>()
+    }
+
     #[cfg(feature = "bls12-381")]
     #[test]
     fn bls12_381_g1() {

@@ -92,9 +92,17 @@ impl<const N: usize> Wnaf<N> {
         naf
     }
 
+    /// Number of significant digits: every digit of weight `2^i`, `i >= len()`,
+    /// is zero.
+    #[cfg_attr(not(feature = "curve448"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
     /// The digit of weight `2^i`, for `i <= 8N`.
     #[inline]
-    fn digit(&self, i: usize) -> i8 {
+    pub(crate) fn digit(&self, i: usize) -> i8 {
         if i < 8 * N {
             self.low[i / 8][i % 8]
         } else {

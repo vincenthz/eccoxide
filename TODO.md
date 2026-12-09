@@ -10,7 +10,6 @@ features:
   needs `expand_message_xof` and Elligator 2 for `q = 3 mod 4` (appendix G.2.3)
 * [ ] RFC 6979 deterministic nonce generation for ECDSA
 * [ ] Schnorr signatures
-* [ ] Ed448 signatures on curve448
 * [ ] Pairing related protocols
 
 optimisation:
@@ -78,6 +77,20 @@ refactor:
 * [ ] factor the duplicated edwards25519 / jubjub `Point` code into a generic
   complete twisted-Edwards `Point<C: EdwardsCurveAM1>` shared by both
 
+## edwards448 (performance)
+
+* [ ] fixed-base comb table for `Point::mul_base` (currently `GENERATOR.scale`),
+  and a static wNAF table of the generator for `double_scalar_mul_base_vartime`,
+  generated with `sage/comb.sage` behind the `table` feature
+* [ ] cached operand forms for the table entries (`d*T` precomputed, affine
+  `Z = 1`), saving one or two of the 9 multiplications of each addition
+* [ ] addition chains for `pow_p34` / `sqrt` / `invert_or_zero` instead of
+  the generic 4-bit windowed exponentiation
+* [ ] consider the decaf approach: compute on the 4-isogenous twisted (`a = -1`)
+  curve, whose addition is cheaper
+* [ ] `PrecomputedPoint` for repeated verification under one public key, as
+  edwards25519 has, and the matching `ed448::PrecomputedPublicKey`
+
 ## curve25519 / edwards25519 (performance)
 
 closing the gap vs the cryptoxide comparison benches (benches/curve25519, x25519):
@@ -100,7 +113,7 @@ closing the gap vs the cryptoxide comparison benches (benches/curve25519, x25519
   remaining lever is the field multiply — benchmark the saturated 4-limb
   (dettman) fiat backend against the current 5-limb unsaturated-solinas one
 * [ ] the same variable-base speedups apply to every other Edwards/Weierstrass
-  `Point::scale` (jubjub, edwards448, sec2)
+  `Point::scale` (jubjub, sec2); edwards448 already uses a fixed 4-bit window
 
 ## ed25519 (performance)
 

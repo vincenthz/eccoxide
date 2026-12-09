@@ -5,6 +5,15 @@
 - **curve448**: `Scalar`, the scalar field of prime order
   2^446 - 13818066809895115352007386748515426880336692474882178609894547503885
   using fiat-crypto word-by-word Montgomery backend
+- **edwards448**: `curve448::Point`, the Ed448 group (RFC 8032) with complete
+  `a = 1` extended-coordinates formulas: constant-time and wNAF scalar
+  multiplication, double-scalar multiplication, compression, cofactor and
+  subgroup checks, and the RFC 7748 4-isogeny to and from curve448.
+  `sage/curve448.sage` derives the constants and test vectors.
+- **curve448**: `MontgomeryPoint::scale` by a `Scalar`
+- **ed448**: Ed448 and Ed448ph signatures (RFC 8032) with contexts, in
+  `protocol::ed448` behind the `ed448` feature (part of `protocols`), pulling
+  cryptoxide for SHAKE256
 
 ## 0.6.0 - 2026-12-07
 

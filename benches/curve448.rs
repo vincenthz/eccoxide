@@ -1,7 +1,7 @@
 //! Divan micro-benchmarks for curve448 ("Goldilocks").
 //!
-//! Covers the base field F(p), p = 2^448 - 2^224 - 1, the scalar field F(ℓ),
-//! and the x-only Montgomery ladder (X448). There is no Edwards group yet.
+//! Covers the base field F(p), p = 2^448 - 2^224 - 1, the scalar field F(q),
+//! the edwards448 group and the x-only Montgomery ladder (X448).
 //!
 //! Run with:
 //!
@@ -105,7 +105,7 @@ mod curve448 {
         }
     }
 
-    // --- scalar field F(ℓ) ------------------------------------------------
+    // --- scalar field F(q) ------------------------------------------------
     mod scalar {
         use super::*;
         use divan::{Bencher, black_box};
@@ -157,6 +157,80 @@ mod curve448 {
             // the reduction Ed448 applies to its SHAKE256 digests
             let bytes: [u8; 114] = core::array::from_fn(|i| (i as u8).wrapping_mul(7));
             bencher.bench(|| Scalar::init_from_bytes_mod_order_le(black_box(&bytes)));
+        }
+    }
+
+    // --- edwards448 group ---------------------------------------------------
+    mod edwards {
+        use super::*;
+        use divan::{Bencher, black_box};
+        use eccoxide::curve::field::Sign;
+
+        fn sc(seed: u8) -> Scalar {
+            Scalar::init_from_bytes_mod_order_le(&core::array::from_fn::<u8, 114, _>(|i| {
+                (i as u8).wrapping_mul(seed).wrapping_add(3)
+            }))
+        }
+
+        fn point() -> Point {
+            Point::GENERATOR.scale(&sc(11))
+        }
+
+        #[divan::bench]
+        fn add(bencher: Bencher) {
+            let (p, q) = (point(), Point::GENERATOR);
+            bencher.bench(|| black_box(&p) + black_box(&q));
+        }
+
+        #[divan::bench]
+        fn double(bencher: Bencher) {
+            let p = point();
+            bencher.bench(|| black_box(&p).double());
+        }
+
+        #[divan::bench]
+        fn scale(bencher: Bencher) {
+            let (p, k) = (point(), sc(7));
+            bencher.bench(|| black_box(&p).scale(black_box(&k)));
+        }
+
+        #[divan::bench]
+        fn scale_vartime(bencher: Bencher) {
+            let (p, k) = (point(), sc(7));
+            bencher.bench(|| black_box(&p).scale_vartime(black_box(&k)));
+        }
+
+        #[divan::bench]
+        fn mul_base(bencher: Bencher) {
+            let k = sc(7);
+            bencher.bench(|| Point::mul_base(black_box(&k)));
+        }
+
+        #[divan::bench]
+        fn double_scalar_mul_base_vartime(bencher: Bencher) {
+            // the Ed448 verification equation
+            let (p, s, k) = (point(), sc(7), sc(13));
+            bencher.bench(|| {
+                Point::double_scalar_mul_base_vartime(black_box(&s), black_box(&k), black_box(&p))
+            });
+        }
+
+        #[divan::bench]
+        fn compress(bencher: Bencher) {
+            let p = point();
+            bencher.bench(|| black_box(&p).compress());
+        }
+
+        #[divan::bench]
+        fn decompress(bencher: Bencher) {
+            let (y, sign): (FieldElement, Sign) = point().compress();
+            bencher.bench(|| Point::decompress(black_box(&y), black_box(sign)));
+        }
+
+        #[divan::bench]
+        fn is_torsion_free(bencher: Bencher) {
+            let p = point();
+            bencher.bench(|| black_box(&p).is_torsion_free());
         }
     }
 

@@ -47,6 +47,10 @@ harness = false
 name = "x448"
 harness = false
 
+[[bench]]
+name = "ed448"
+harness = false
+
 [features]
 default = ["sec2", "sm2", "table", "curve25519", "ristretto255", "bls12-381",
            "hash-to-curve", "bls12-381-hash-to-curve", "jubjub", "protocols"]
@@ -119,7 +123,7 @@ sm2 = []
 ################################
 #### Protocols
 ################################
-protocols = ["x25519", "ed25519", "x448", "ecdsa"]
+protocols = ["x25519", "ed25519", "x448", "ed448", "ecdsa"]
 
 # Protocol built on top of curve25519: Montgomery ladder (X25519) and Signature (Ed25519)
 # Note that ed25519 pull cryptoxide for hashing with sha512
@@ -129,8 +133,10 @@ ed25519 = ["curve25519", "cryptoxide", "cryptoxide/sha2"]
 # Ed25519 parametrized by BLAKE2b-512
 ed25519-blake2 = ["ed25519", "cryptoxide/blake2"]
 
-# Protocol built on top of curve448: Montgomery ladder (X448)
+# Protocol built on top of curve448: Montgomery ladder (X448) and Signature (Ed448)
+# Note that ed448 pull cryptoxide for hashing with shake256
 x448 = ["curve448"]
+ed448 = ["curve448", "cryptoxide", "cryptoxide/sha3"]
 
 # ECDSA signatures on the sec2 weierstrass curves.
 ecdsa = ["cryptoxide", "cryptoxide/sha2"]

@@ -61,6 +61,8 @@ each behind its own cargo feature:
   scheme is also parametrized by the hash function through the `_with`
   interface, with BLAKE2b-512 provided behind `ed25519-blake2`
 * `x448`: X448 Diffie-Hellman key agreement (RFC 7748), on Curve448
+* `ed448`: Ed448 and Ed448ph digital signatures (RFC 8032), with contexts, on
+  edwards448
 * `ristretto255`: the ristretto255 prime-order group (RFC 9496), on edwards25519,
   with canonical encoding/decoding and a uniform-bytes one-way map
 * `ecdsa`: ECDSA digital signatures (SEC1), on any of the SEC2 weierstrass curves;
@@ -107,11 +109,12 @@ Protocols:
 * `ed25519`: enable Ed25519 signature
 * `ed25519-blake2`: enable the BLAKE2b-512 variant of Ed25519 and expose the `protocol::ed25519::blake2b` module
 * `x448`: enable X448 (DH)
+* `ed448`: enable Ed448 signature
 * `ecdsa`: enable ECDSA for many SEC2 curves
 
 ## Future plans
 
-Future plans include Ed448 signatures, curve9767, the curve448/edwards448
+Future plans include curve9767, the curve448/edwards448
 hash-to-curve suites, and other curves.
 
 ## FAQ

@@ -9,6 +9,13 @@
 //! * [`MontgomeryPoint`]: an x-only point on the Montgomery curve
 //!   `B·y^2 = x^3 + A·x^2 + x` (with A = 156326, B = 1), with the
 //!   constant-time Montgomery ladder used by X448
+//! * [`Point`]: a point on the Edwards curve edwards448
+//!   `x^2 + y^2 = 1 + d·x^2·y^2` (with d = -39081), the group of Ed448
+//!   (RFC 8032), of order `4·q`
+//!
+//! The two curves are related by the 4-isogeny of RFC 7748 section 4.2 (see
+//! [`Point::to_montgomery`]), not by a birational map as curve25519 and
+//! edwards25519 are.
 //!
 //! The base field uses the fiat-crypto unsaturated-solinas backend and the
 //! scalar field the word-by-word Montgomery one, in the same fashion as the
@@ -19,12 +26,15 @@
 //! modulo the group order), so it consumes raw scalar bytes rather than a
 //! [`Scalar`].
 
+use crate::curve::edwards::{EdwardsCurve, EdwardsCurveA1};
 use crate::curve::fiat::p448_scalar_64::*;
 use crate::curve::fiat::p448_solinas_64::*;
 use crate::curve::field::{Field, FieldSqrt, Sign};
 use crate::curve::montgomery::{MontgomeryCurve, MontgomeryCurveB1};
-use crate::mp::ct::{Choice, CtEqual, CtOption, CtZero};
+use crate::curve::wnaf::Wnaf;
+use crate::mp::ct::{Choice, CtEqual, CtOption, CtSelect, CtZero};
 use crate::{fiat_field_montgomery_impl, fiat_field_solinas_impl, fiat_field_sqrt_define};
+use core::ops::{Add, Mul, Neg, Sub};
 
 const FE_LIMBS_SIZE: usize = 8;
 const GM_LIMBS_SIZE: usize = 7;
@@ -153,6 +163,14 @@ const P14_BYTES: [u8; 56] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
+/// (p - 3) / 4 (big-endian), the exponent of the square root of a quotient
+const PM3D4_BYTES: [u8; 56] = [
+    0x3f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+];
+
 impl FieldElement {
     /// Fixed 4-bit windowed exponentiation by the big-endian constant exponent
     /// `exp`. The exponent is public, so the control flow leaks nothing.
@@ -212,6 +230,36 @@ impl FieldElement {
         let r = self.pow_const(&P14_BYTES);
         let r2 = &r * &r;
         CtOption::from((r2.ct_eq(self), r))
+    }
+
+    /// `self^((p-3)/4)`, the exponentiation of [`Self::sqrt_div`].
+    fn pow_p34(&self) -> Self {
+        self.pow_const(&PM3D4_BYTES)
+    }
+
+    /// A square root of `u / v`, or `None` when `u / v` is not a square.
+    ///
+    /// As in RFC 8032 section 5.2.3, the candidate `x = u^3·v·(u^5·v^3)^((p-3)/4)`
+    /// costs a single exponentiation and no inversion; it is a root of `u / v`
+    /// exactly when `v·x^2 = u`. A zero `u` yields 0, a zero `v` (with a
+    /// non-zero `u`) `None`.
+    pub(crate) fn sqrt_div(u: &FieldElement, v: &FieldElement) -> CtOption<FieldElement> {
+        let uv = u * v;
+        let u3v = &u.square() * &uv;
+        let u5v3 = &u3v * &uv.square();
+        let x = &u3v * &u5v3.pow_p34();
+        let check = v * &x.square();
+        CtOption::from((check.ct_eq(u), x))
+    }
+
+    /// Constant-time parity of the canonical (fully reduced) value: the sign
+    /// bit of the x-coordinate in the RFC 8032 point encoding.
+    ///
+    /// Unlike [`Self::sign`], which reads the low bit of the first unsaturated
+    /// limb, this reduces first, so it is also correct when the internal
+    /// representation is not the canonical one.
+    pub(crate) fn is_odd(&self) -> Choice {
+        Choice((self.to_bytes_le()[0] & 1) as u64)
     }
 }
 fiat_field_sqrt_define!(FieldElement);
@@ -532,6 +580,11 @@ impl MontgomeryPoint {
             u: &x * &z.invert_or_zero(),
         }
     }
+
+    /// Scalar multiplication by a [`Scalar`] using the Montgomery ladder.
+    pub fn scale(&self, k: &Scalar) -> Self {
+        self.scale_bytes(&k.to_bytes_be())
+    }
 }
 
 impl PartialEq for MontgomeryPoint {
@@ -540,6 +593,639 @@ impl PartialEq for MontgomeryPoint {
     }
 }
 impl Eq for MontgomeryPoint {}
+
+impl<'a, 'b> Mul<&'b Scalar> for &'a MontgomeryPoint {
+    type Output = MontgomeryPoint;
+    fn mul(self, k: &'b Scalar) -> MontgomeryPoint {
+        self.scale(k)
+    }
+}
+
+// ***********************************************************************
+// edwards448: x^2 + y^2 = 1 + d x^2 y^2 , with d = -39081
+// ***********************************************************************
+
+const ED_A_BYTES: [u8; 56] = MONT_B_BYTES; // a = 1
+const ED_D_BYTES: [u8; 56] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x67, 0x56,
+];
+// 2 * d
+const ED_D2_BYTES: [u8; 56] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xce, 0xad,
+];
+// Edwards base point coordinates (RFC 8032 section 5.2)
+const ED_GX_BYTES: [u8; 56] = [
+    0x4f, 0x19, 0x70, 0xc6, 0x6b, 0xed, 0x0d, 0xed, 0x22, 0x1d, 0x15, 0xa6, 0x22, 0xbf, 0x36, 0xda,
+    0x9e, 0x14, 0x65, 0x70, 0x47, 0x0f, 0x17, 0x67, 0xea, 0x6d, 0xe3, 0x24, 0xa3, 0xd3, 0xa4, 0x64,
+    0x12, 0xae, 0x1a, 0xf7, 0x2a, 0xb6, 0x65, 0x11, 0x43, 0x3b, 0x80, 0xe1, 0x8b, 0x00, 0x93, 0x8e,
+    0x26, 0x26, 0xa8, 0x2b, 0xc7, 0x0c, 0xc0, 0x5e,
+];
+const ED_GY_BYTES: [u8; 56] = [
+    0x69, 0x3f, 0x46, 0x71, 0x6e, 0xb6, 0xbc, 0x24, 0x88, 0x76, 0x20, 0x37, 0x56, 0xc9, 0xc7, 0x62,
+    0x4b, 0xea, 0x73, 0x73, 0x6c, 0xa3, 0x98, 0x40, 0x87, 0x78, 0x9c, 0x1e, 0x05, 0xa0, 0xc2, 0xd7,
+    0x3a, 0xd3, 0xff, 0x1c, 0xe6, 0x7c, 0x39, 0xc4, 0xfd, 0xbd, 0x13, 0x2c, 0x4e, 0xd7, 0xc8, 0xad,
+    0x98, 0x08, 0x79, 0x5b, 0xf2, 0x30, 0xfa, 0x14,
+];
+// Edwards base point extended T = GX * GY
+const ED_GT_BYTES: [u8; 56] = [
+    0xc7, 0x5e, 0xb5, 0x8a, 0xee, 0x22, 0x1c, 0x6c, 0xce, 0xc3, 0x9d, 0x2d, 0x50, 0x8d, 0x91, 0xc9,
+    0xc5, 0x05, 0x6a, 0x18, 0x3f, 0x84, 0x51, 0xd2, 0x60, 0xd7, 0x16, 0x67, 0xe2, 0x35, 0x6d, 0x58,
+    0xf1, 0x79, 0xde, 0x90, 0xb5, 0xb2, 0x7d, 0xa1, 0xf7, 0x8f, 0xa0, 0x7d, 0x85, 0x66, 0x2d, 0x1d,
+    0xeb, 0x06, 0x62, 0x4e, 0x82, 0xaf, 0x95, 0xf3,
+];
+
+/// q, the order of the base point (big-endian), from [`ORDER_LIMBS`]
+const ORDER_BYTES: [u8; 56] = {
+    let mut out = [0u8; 56];
+    let mut i = 0;
+    while i < 56 {
+        out[i] = (ORDER_LIMBS[i / 8] >> (8 * (7 - i % 8))) as u8;
+        i += 1;
+    }
+    out
+};
+
+/// The Edwards curve `x^2 + y^2 = 1 - 39081·x^2·y^2` (edwards448)
+#[derive(Debug, Clone, Copy)]
+pub struct EdCurve;
+
+impl EdwardsCurve for EdCurve {
+    type FieldElement = FieldElement;
+    const A: FieldElement = FieldElement::from_bytes_unchecked_be(&ED_A_BYTES);
+    const D: FieldElement = FieldElement::from_bytes_unchecked_be(&ED_D_BYTES);
+    const D2: FieldElement = FieldElement::from_bytes_unchecked_be(&ED_D2_BYTES);
+}
+impl EdwardsCurveA1 for EdCurve {}
+
+/// Point on the Edwards curve edwards448, in extended homogeneous coordinates
+/// `(X:Y:Z:T)` with `x = X/Z`, `y = Y/Z` and `T = XY/Z`.
+///
+/// The group law is the unified addition of Hisil, Wong, Carter and Dawson
+/// ("Twisted Edwards curves revisited", 2008) for `a = 1`, which is complete
+/// since `a = 1` is a square and `d = -39081` is not: there are no exceptional
+/// cases, doubling and the 4-torsion included.
+///
+/// The curve group has order `4·q`, so a point is not necessarily in the
+/// prime-order subgroup generated by [`Point::GENERATOR`]; see
+/// [`Point::is_torsion_free`], [`Point::is_small_order`] and
+/// [`Point::mul_by_cofactor`].
+#[derive(Clone, Debug)]
+pub struct Point {
+    x: FieldElement,
+    y: FieldElement,
+    z: FieldElement,
+    t: FieldElement,
+}
+
+/// The four products `(E, F, G, H)` of the `a = 1` doubling formula applied to
+/// the projective coordinates `(X, Y, Z)`:
+///
+/// ```text
+/// E = 2*X*Y                F = X^2 + Y^2 - 2*Z^2
+/// G = X^2 + Y^2            H = X^2 - Y^2
+/// ```
+///
+/// The doubled point is `(E*F : G*H : F*G)` in projective coordinates, with the
+/// extended coordinate `T = E*H`. The doubling formula itself never reads `T`.
+fn double_parts(
+    x: &FieldElement,
+    y: &FieldElement,
+    z: &FieldElement,
+) -> (FieldElement, FieldElement, FieldElement, FieldElement) {
+    let xx = x.square();
+    let yy = y.square();
+    let zz2 = z.square().double(); // 2*Z^2
+    let g = &xx + &yy;
+    let h = &xx - &yy;
+    let e = &(x + y).square() - &g; // (X+Y)^2 - (X^2 + Y^2) = 2*X*Y
+    let f = &g - &zz2;
+    (e, f, g, h)
+}
+
+/// Width of the wNAF recoding of the variable-time scalar multiplications.
+const WNAF_W: u32 = 5;
+
+/// Number of odd multiples `1P, 3P, …, (2^(WNAF_W-1) - 1)P` a width-[`WNAF_W`]
+/// recoding reads.
+const WNAF_LEN: usize = 1 << (WNAF_W - 2);
+
+/// Odd multiples `P, 3P, 5P, …` of `p`, for the wNAF digits.
+fn odd_multiples(p: &Point) -> [Point; WNAF_LEN] {
+    let p2 = p.double();
+    let mut table = [Point::IDENTITY; WNAF_LEN];
+    table[0] = p.clone();
+    for i in 1..WNAF_LEN {
+        table[i] = &table[i - 1] + &p2;
+    }
+    table
+}
+
+/// Add `digit * P` to `q`, where `table` holds the odd multiples of `P` and
+/// `digit` is a non-zero wNAF digit.
+#[inline]
+fn add_wnaf_multiple(q: &Point, table: &[Point; WNAF_LEN], digit: i8) -> Point {
+    let entry = &table[(digit.unsigned_abs() >> 1) as usize];
+    if digit > 0 {
+        q.add(entry)
+    } else {
+        q.add(&entry.negate())
+    }
+}
+
+impl Point {
+    /// Neutral element of the group (the affine point `(0, 1)`)
+    pub const IDENTITY: Self = Point {
+        x: FieldElement::zero(),
+        y: FieldElement::one(),
+        z: FieldElement::one(),
+        t: FieldElement::zero(),
+    };
+
+    /// Curve generator (base point) of the prime-order subgroup, from RFC 8032
+    pub const GENERATOR: Self = Point {
+        x: FieldElement::from_bytes_unchecked_be(&ED_GX_BYTES),
+        y: FieldElement::from_bytes_unchecked_be(&ED_GY_BYTES),
+        z: FieldElement::one(),
+        t: FieldElement::from_bytes_unchecked_be(&ED_GT_BYTES),
+    };
+
+    fn from_affine(x: &FieldElement, y: &FieldElement) -> Self {
+        Point {
+            x: x.clone(),
+            y: y.clone(),
+            z: FieldElement::one(),
+            t: x * y,
+        }
+    }
+
+    /// Try to create a point from its affine coordinates `(x, y)`, returning
+    /// `None` if the point is not on the curve.
+    pub fn from_coordinate(x: &FieldElement, y: &FieldElement) -> Option<Self> {
+        // x^2 + y^2 == 1 + d*x^2*y^2
+        let xx = x.square();
+        let yy = y.square();
+        let lhs = &xx + &yy;
+        let rhs = &FieldElement::one() + &(&EdCurve::D * &(&xx * &yy));
+        if lhs.ct_eq(&rhs).is_true() {
+            Some(Point::from_affine(x, y))
+        } else {
+            None
+        }
+    }
+
+    /// Return the affine coordinates `(x, y)` of the point
+    pub fn to_affine(&self) -> (FieldElement, FieldElement) {
+        let zinv = self.z.inverse();
+        (&self.x * &zinv, &self.y * &zinv)
+    }
+
+    /// Whether this is the neutral element, in constant time.
+    pub fn is_identity(&self) -> bool {
+        (self.x.ct_eq(&FieldElement::zero()) & self.y.ct_eq(&self.z)).is_true()
+    }
+
+    /// Point doubling (4M + 4S).
+    pub fn double(&self) -> Point {
+        let (e, f, g, h) = double_parts(&self.x, &self.y, &self.z);
+        Point {
+            x: &e * &f,
+            y: &g * &h,
+            z: &f * &g,
+            t: &e * &h,
+        }
+    }
+
+    /// `2^n * self` for `n >= 1`: as doubling never reads `T`, only the last
+    /// doubling computes it.
+    fn double_repeat(&self, n: u32) -> Point {
+        debug_assert!(n >= 1);
+        let (mut x, mut y, mut z) = (self.x.clone(), self.y.clone(), self.z.clone());
+        for _ in 1..n {
+            let (e, f, g, h) = double_parts(&x, &y, &z);
+            x = &e * &f;
+            y = &g * &h;
+            z = &f * &g;
+        }
+        let (e, f, g, h) = double_parts(&x, &y, &z);
+        Point {
+            x: &e * &f,
+            y: &g * &h,
+            z: &f * &g,
+            t: &e * &h,
+        }
+    }
+
+    /// Complete point addition (9M), valid for every pair of points.
+    pub fn add(&self, other: &Point) -> Point {
+        let a = &self.x * &other.x;
+        let b = &self.y * &other.y;
+        let c = &(&EdCurve::D * &self.t) * &other.t; // d*T1*T2
+        let d = &self.z * &other.z;
+        let e = &(&(&self.x + &self.y) * &(&other.x + &other.y)) - &(&a + &b);
+        let f = &d - &c;
+        let g = &d + &c;
+        let h = &b - &a;
+        Point {
+            x: &e * &f,
+            y: &g * &h,
+            z: &f * &g,
+            t: &e * &h,
+        }
+    }
+
+    fn negate(&self) -> Point {
+        Point {
+            x: -&self.x,
+            y: self.y.clone(),
+            z: self.z.clone(),
+            t: -&self.t,
+        }
+    }
+
+    /// `table[i] = i * self` for `i` in `0..16`
+    fn window_table(&self) -> [Point; 16] {
+        let mut table = [Point::IDENTITY; 16];
+        table[1] = self.clone();
+        for i in 2..16 {
+            table[i] = if i % 2 == 0 {
+                table[i / 2].double()
+            } else {
+                &table[i - 1] + self
+            };
+        }
+        table
+    }
+
+    /// Constant-time lookup of `table[index]`: the whole table is scanned so
+    /// the memory access pattern does not depend on the (secret) `index`.
+    fn select_window(table: &[Point; 16], index: u8) -> Point {
+        let mut acc = Point::IDENTITY;
+        for (j, t) in table.iter().enumerate() {
+            let take = (j as u64).ct_eq(&(index as u64));
+            acc = Point::ct_select(take, t, &acc);
+        }
+        acc
+    }
+
+    /// Constant-time scalar multiplication by a big-endian scalar.
+    ///
+    /// A fixed 4-bit window: four doublings and one complete addition of a
+    /// multiple of `self` selected in constant time per nibble of the scalar,
+    /// so the running time only depends on the scalar length.
+    pub fn scale_bytes(&self, k_be: &[u8]) -> Point {
+        let table = self.window_table();
+        let mut q = Point::IDENTITY;
+        for (i, &byte) in k_be.iter().enumerate() {
+            if i > 0 {
+                q = q.double_repeat(4);
+            }
+            q = q.add(&Self::select_window(&table, byte >> 4));
+            q = q.double_repeat(4);
+            q = q.add(&Self::select_window(&table, byte & 0x0f));
+        }
+        q
+    }
+
+    /// Constant-time scalar multiplication by a [`Scalar`].
+    pub fn scale(&self, k: &Scalar) -> Point {
+        self.scale_bytes(&k.to_bytes_be())
+    }
+
+    /// Variable-time scalar multiplication `k * self`, using a width-5 wNAF.
+    ///
+    /// Only for a public scalar.
+    pub fn scale_vartime(&self, k: &Scalar) -> Point {
+        let naf = Wnaf::new(&k.to_bytes_be(), WNAF_W);
+        let table = odd_multiples(self);
+
+        // `pending` counts the doublings a run of zero digits has accumulated,
+        // applied in one go so that only the last of them computes `T`
+        let mut q = Point::IDENTITY;
+        let mut pending = 0;
+        for i in (0..naf.len()).rev() {
+            pending += 1;
+            let digit = naf.digit(i);
+            if digit != 0 {
+                q = add_wnaf_multiple(&q.double_repeat(pending), &table, digit);
+                pending = 0;
+            }
+        }
+        if pending > 0 {
+            q = q.double_repeat(pending);
+        }
+        q
+    }
+
+    /// Variable-time double-scalar multiplication `s * B + k * p`, where `B` is
+    /// the curve generator: the verification equation of Ed448.
+    ///
+    /// Only for public scalars.
+    pub fn double_scalar_mul_base_vartime(s: &Scalar, k: &Scalar, p: &Point) -> Point {
+        let s_naf = Wnaf::new(&s.to_bytes_be(), WNAF_W);
+        let k_naf = Wnaf::new(&k.to_bytes_be(), WNAF_W);
+        let base_table = odd_multiples(&Point::GENERATOR);
+        let p_table = odd_multiples(p);
+
+        let mut q = Point::IDENTITY;
+        let mut pending = 0;
+        for i in (0..core::cmp::max(s_naf.len(), k_naf.len())).rev() {
+            pending += 1;
+            let (s_digit, k_digit) = (s_naf.digit(i), k_naf.digit(i));
+            if s_digit == 0 && k_digit == 0 {
+                continue;
+            }
+            q = q.double_repeat(pending);
+            pending = 0;
+            if s_digit != 0 {
+                q = add_wnaf_multiple(&q, &base_table, s_digit);
+            }
+            if k_digit != 0 {
+                q = add_wnaf_multiple(&q, &p_table, k_digit);
+            }
+        }
+        if pending > 0 {
+            q = q.double_repeat(pending);
+        }
+        q
+    }
+
+    /// Constant-time fixed-base scalar multiplication: `scalar · B`, where `B`
+    /// is the curve generator.
+    ///
+    /// There is no precomputed table for edwards448 yet, so this is
+    /// [`Point::scale`] of the generator.
+    pub fn mul_base(scalar: &Scalar) -> Point {
+        Point::GENERATOR.scale(scalar)
+    }
+
+    /// Point compression: the y-coordinate together with the sign of x, where
+    /// [`Sign::Negative`] means that the canonical x is odd (the RFC 8032 sign
+    /// bit).
+    pub fn compress(&self) -> (FieldElement, Sign) {
+        let (x, y) = self.to_affine();
+        let sign = if x.is_odd().is_true() {
+            Sign::Negative
+        } else {
+            Sign::Positive
+        };
+        (y, sign)
+    }
+
+    /// Point decompression: recover the point from a y-coordinate and the sign
+    /// of x (see [`Point::compress`]).
+    ///
+    /// Returns `None` if no curve point has this y-coordinate, and for the
+    /// non-canonical [`Sign::Negative`] of an x equal to 0 (`y = ±1`), which
+    /// RFC 8032 section 5.2.3 rejects.
+    pub fn decompress(y: &FieldElement, x_sign: Sign) -> Option<Self> {
+        // x^2 = (y^2 - 1) / (d*y^2 - 1) ; the denominator is never zero, as
+        // d*y^2 = 1 would make d a square
+        let one = FieldElement::one();
+        let yy = y.square();
+        let u = &yy - &one;
+        let v = &(&EdCurve::D * &yy) - &one;
+        let x = FieldElement::sqrt_div(&u, &v).into_option()?;
+        let want_odd = Choice::from(x_sign == Sign::Negative);
+        if x.is_zero() && want_odd.is_true() {
+            return None;
+        }
+        let flip = x.is_odd().ct_eq(&want_odd).negate();
+        let x = FieldElement::ct_select(flip, &-&x, &x);
+        Some(Point::from_affine(&x, y))
+    }
+
+    /// `4 * self`: the multiplication by the cofactor, which sends every point
+    /// into the prime-order subgroup.
+    pub fn mul_by_cofactor(&self) -> Point {
+        self.double_repeat(2)
+    }
+
+    /// Whether the point lies in the 4-torsion (its order divides the cofactor
+    /// 4), the points a protocol may want to reject. Constant time.
+    pub fn is_small_order(&self) -> bool {
+        self.mul_by_cofactor().is_identity()
+    }
+
+    /// Whether the point lies in the prime-order subgroup: `q * self` is the
+    /// identity. Constant time (a full scalar multiplication).
+    pub fn is_torsion_free(&self) -> bool {
+        self.scale_bytes(&ORDER_BYTES).is_identity()
+    }
+
+    /// The u-coordinate of the image of this point on curve448, in constant
+    /// time: `u = y^2 / x^2` (see [`Point::to_montgomery`]).
+    ///
+    /// The points where the map is undefined (`x = 0`: the identity and the
+    /// point `(0, -1)` of order 2) yield 0, the value the Montgomery ladder
+    /// likewise reports for the point at infinity.
+    pub fn to_montgomery_u_ct(&self) -> FieldElement {
+        // y / x = Y / X, so the projective coordinates are read directly
+        (&self.y * &self.x.invert_or_zero()).square()
+    }
+
+    /// The u-coordinate `y^2 / x^2` of the image of this point on curve448.
+    ///
+    /// Returns `None` when `x = 0`.
+    pub fn to_montgomery_u(&self) -> Option<FieldElement> {
+        if self.x.is_zero() {
+            None
+        } else {
+            Some(self.to_montgomery_u_ct())
+        }
+    }
+
+    /// The image `(u, v)` of this point on curve448 by the 4-isogeny of
+    /// RFC 7748 section 4.2:
+    ///
+    /// ```text
+    /// (u, v) = (y^2/x^2, (2 - x^2 - y^2)*y/x^3)
+    /// ```
+    ///
+    /// The map is a group homomorphism, so `(k·P).to_montgomery_u()` is the
+    /// u-coordinate the X448 ladder computes for `k` and `P.to_montgomery_u()`,
+    /// and it sends [`Point::GENERATOR`] to the curve448 base point `u = 5`. It
+    /// is not a birational map: its kernel is the 4-torsion, and
+    /// [`Point::from_montgomery`] is its dual, not its inverse.
+    ///
+    /// Returns `None` when `x = 0`.
+    pub fn to_montgomery(&self) -> Option<(FieldElement, FieldElement)> {
+        let (x, y) = self.to_affine();
+        if x.is_zero() {
+            return None;
+        }
+        let x_inv = x.inverse();
+        let y_over_x = &y * &x_inv;
+        let u = y_over_x.square();
+        let two_minus = &FieldElement::from_u64(2) - &(&x.square() + &y.square());
+        let v = &(&two_minus * &y_over_x) * &x_inv.square();
+        Some((u, v))
+    }
+
+    /// The image of the curve448 point `(u, v)` on edwards448 by the
+    /// 4-isogeny of RFC 7748 section 4.2:
+    ///
+    /// ```text
+    /// x = 4*v*(u^2 - 1) / (u^4 - 2*u^2 + 4*v^2 + 1)
+    /// y = -(u^5 - 2*u^3 - 4*u*v^2 + u) / (u^5 - 2*u^2*v^2 - 2*u^3 - 2*v^2 + u)
+    /// ```
+    ///
+    /// This is the dual of [`Point::to_montgomery`], not its inverse: the
+    /// composition of the two is the multiplication by 4, so
+    /// `Point::from_montgomery(P.to_montgomery())` is `P.mul_by_cofactor()`.
+    ///
+    /// Returns `None` when `(u, v)` is not on curve448 or a denominator
+    /// vanishes.
+    pub fn from_montgomery(u: &FieldElement, v: &FieldElement) -> Option<Self> {
+        let one = FieldElement::one();
+        let uu = u.square();
+        let vv = v.square();
+        let uuu = &uu * u;
+        let u5 = &uuu * &uu;
+        let vv2 = vv.double();
+        let x_num = &v.double().double() * &(&uu - &one);
+        let x_den = &(&(&uu.square() - &uu.double()) + &vv2.double()) + &one;
+        // u^5 - 2u^3 + u, common to both terms of y
+        let common = &(&u5 - &uuu.double()) + u;
+        let y_num = -&(&common - &(u * &vv2.double()));
+        let y_den = &(&common - &(&uu * &vv2)) - &vv2;
+        if x_den.is_zero() || y_den.is_zero() {
+            return None;
+        }
+        let x = &x_num * &x_den.inverse();
+        let y = &y_num * &y_den.inverse();
+        Point::from_coordinate(&x, &y)
+    }
+}
+
+impl CtSelect for Point {
+    fn ct_select(cond: Choice, a: &Point, b: &Point) -> Point {
+        Point {
+            x: FieldElement::ct_select(cond, &a.x, &b.x),
+            y: FieldElement::ct_select(cond, &a.y, &b.y),
+            z: FieldElement::ct_select(cond, &a.z, &b.z),
+            t: FieldElement::ct_select(cond, &a.t, &b.t),
+        }
+    }
+    fn ct_assign(&mut self, cond: Choice, other: &Point) {
+        *self = Self::ct_select(cond, other, self);
+    }
+}
+
+impl PartialEq for Point {
+    fn eq(&self, other: &Self) -> bool {
+        // (X1:Y1:Z1) == (X2:Y2:Z2) iff X1 * Z2 == X2 * Z1 and Y1 * Z2 == Y2 * Z1
+        let x1z2 = &self.x * &other.z;
+        let x2z1 = &other.x * &self.z;
+        let y1z2 = &self.y * &other.z;
+        let y2z1 = &other.y * &self.z;
+        (x1z2.ct_eq(&x2z1) & y1z2.ct_eq(&y2z1)).is_true()
+    }
+}
+impl Eq for Point {}
+
+impl Neg for Point {
+    type Output = Point;
+    fn neg(self) -> Point {
+        self.negate()
+    }
+}
+impl<'a> Neg for &'a Point {
+    type Output = Point;
+    fn neg(self) -> Point {
+        self.negate()
+    }
+}
+
+impl<'a, 'b> Add<&'b Point> for &'a Point {
+    type Output = Point;
+    fn add(self, other: &'b Point) -> Point {
+        Point::add(self, other)
+    }
+}
+impl<'b> Add<&'b Point> for Point {
+    type Output = Point;
+    fn add(self, other: &'b Point) -> Point {
+        &self + other
+    }
+}
+impl<'a> Add<Point> for &'a Point {
+    type Output = Point;
+    fn add(self, other: Point) -> Point {
+        self + &other
+    }
+}
+impl Add<Point> for Point {
+    type Output = Point;
+    fn add(self, other: Point) -> Point {
+        &self + &other
+    }
+}
+impl<'a, 'b> Sub<&'b Point> for &'a Point {
+    type Output = Point;
+    fn sub(self, other: &'b Point) -> Point {
+        Point::add(self, &other.negate())
+    }
+}
+impl<'b> Sub<&'b Point> for Point {
+    type Output = Point;
+    fn sub(self, other: &'b Point) -> Point {
+        &self - other
+    }
+}
+impl<'a> Sub<Point> for &'a Point {
+    type Output = Point;
+    fn sub(self, other: Point) -> Point {
+        self - &other
+    }
+}
+impl Sub<Point> for Point {
+    type Output = Point;
+    fn sub(self, other: Point) -> Point {
+        &self - &other
+    }
+}
+
+impl<'a, 'b> Mul<&'b Scalar> for &'a Point {
+    type Output = Point;
+    fn mul(self, k: &'b Scalar) -> Point {
+        self.scale(k)
+    }
+}
+impl<'b> Mul<&'b Scalar> for Point {
+    type Output = Point;
+    fn mul(self, k: &'b Scalar) -> Point {
+        self.scale(k)
+    }
+}
+impl<'a, 'b> Mul<&'b Point> for &'a Scalar {
+    type Output = Point;
+    fn mul(self, p: &'b Point) -> Point {
+        p.scale(self)
+    }
+}
+
+impl crate::curve::group::CurveGroup for Point {
+    type Scalar = Scalar;
+
+    const IDENTITY: Self = Point::IDENTITY;
+    const GENERATOR: Self = Point::GENERATOR;
+
+    fn double(&self) -> Self {
+        Point::double(self)
+    }
+    fn mul_base(scalar: &Scalar) -> Self {
+        Point::mul_base(scalar)
+    }
+    fn mul_vartime(&self, scalar: &Scalar) -> Self {
+        self.scale_vartime(scalar)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -567,7 +1253,7 @@ mod tests {
 
         #[test]
         fn order_wraps() {
-            // -1 encodes as q - 1, and ℓ - 1 + 1 wraps to zero
+            // -1 encodes as q - 1, and q - 1 + 1 wraps to zero
             assert_eq!((-&Scalar::one()).to_bytes_le(), order_m1_le());
             let m1 = Scalar::from_bytes_le(&order_m1_le()).expect("q - 1 is canonical");
             assert!((&m1 + &Scalar::one()).is_zero());
@@ -675,6 +1361,484 @@ mod tests {
             let sq = x.square();
             let r = sq.sqrt().into_option().expect("square is a residue");
             assert_eq!(&r * &r, sq);
+        }
+    }
+
+    mod edwards {
+        use super::super::*;
+
+        fn fe_le(bytes: &[u8; 56]) -> FieldElement {
+            FieldElement::from_bytes_le(bytes).expect("valid field element")
+        }
+
+        fn sc_le(bytes: &[u8; 56]) -> Scalar {
+            Scalar::from_bytes_le(bytes).expect("valid scalar")
+        }
+
+        /// The RFC 8032 57-byte encoding, built from `compress`.
+        fn encode(p: &Point) -> [u8; 57] {
+            let (y, sign) = p.compress();
+            let mut out = [0u8; 57];
+            out[..56].copy_from_slice(&y.to_bytes_le());
+            if sign == Sign::Negative {
+                out[56] = 0x80;
+            }
+            out
+        }
+
+        /// The points of order 2 and 4: `(0, -1)` and `(1, 0)`.
+        fn torsion() -> (Point, Point) {
+            let zero = FieldElement::zero();
+            let one = FieldElement::one();
+            let t2 = Point::from_coordinate(&zero, &-&one).expect("(0, -1) on curve");
+            let t4 = Point::from_coordinate(&one, &zero).expect("(1, 0) on curve");
+            (t2, t4)
+        }
+
+        fn sample_scalars() -> [Scalar; 4] {
+            [
+                Scalar::from_u64(7),
+                Scalar::init_from_bytes_mod_order_le(&[0xa5u8; 114]),
+                -&Scalar::one(),
+                Scalar::init_from_bytes_mod_order_le(&core::array::from_fn::<u8, 114, _>(|i| {
+                    (i as u8).wrapping_mul(29).wrapping_add(11)
+                })),
+            ]
+        }
+
+        #[test]
+        fn generator_on_curve() {
+            let (x, y) = Point::GENERATOR.to_affine();
+            assert!(Point::from_coordinate(&x, &y).is_some());
+            // the stored extended T must equal x*y
+            assert_eq!(&x * &y, FieldElement::from_bytes_unchecked_be(&ED_GT_BYTES));
+            assert_eq!(EdCurve::D2, EdCurve::D.double());
+            assert_eq!(EdCurve::D, -&FieldElement::from_u64(39081));
+        }
+
+        #[test]
+        fn identity_laws() {
+            let g = Point::GENERATOR;
+            assert!(Point::IDENTITY.is_identity());
+            assert!(!g.is_identity());
+            assert_eq!(&g + &Point::IDENTITY, g);
+            assert_eq!(&Point::IDENTITY + &g, g);
+            assert!((&g - &g).is_identity());
+            assert_eq!(Point::IDENTITY.double(), Point::IDENTITY);
+        }
+
+        #[test]
+        fn double_matches_add() {
+            let g = Point::GENERATOR;
+            assert_eq!(g.double(), &g + &g);
+            assert_eq!(g.double_repeat(3), g.double().double().double());
+            assert_eq!(g.scale_bytes(&[2]), g.double());
+            assert_eq!(g.scale_bytes(&[3]), &g.double() + &g);
+        }
+
+        #[test]
+        fn scale_matches_repeated_addition() {
+            // every window entry, and a two-byte scalar
+            let g = Point::GENERATOR;
+            let mut acc = Point::IDENTITY;
+            for k in 0u16..300 {
+                assert_eq!(g.scale_bytes(&k.to_be_bytes()), acc, "k={}", k);
+                assert_eq!(g.scale_vartime(&Scalar::from_u64(k as u64)), acc, "k={}", k);
+                acc = &acc + &g;
+            }
+        }
+
+        #[test]
+        fn generator_has_order_q() {
+            assert!(Point::GENERATOR.scale_bytes(&ORDER_BYTES).is_identity());
+            assert!(Point::GENERATOR.is_torsion_free());
+            // q - 1 is -1
+            let m1 = -&Scalar::one();
+            assert_eq!(Point::GENERATOR.scale(&m1), -&Point::GENERATOR);
+            assert_eq!(Point::GENERATOR.scale_vartime(&m1), -&Point::GENERATOR);
+        }
+
+        #[test]
+        fn torsion_points() {
+            let (t2, t4) = torsion();
+            let g = Point::GENERATOR;
+            assert_eq!(t4.double(), t2);
+            assert_eq!(&t4 + &t4, t2);
+            assert!(t2.double().is_identity());
+            assert!((&t2 + &t2).is_identity());
+            assert_eq!(&t4 + &t2, -&t4);
+            for p in [&Point::IDENTITY, &t2, &t4] {
+                assert!(p.is_small_order());
+                assert!(p.mul_by_cofactor().is_identity());
+            }
+            assert!(!g.is_small_order());
+            assert!(!t4.is_torsion_free());
+            assert!(!(&g + &t4).is_torsion_free());
+            assert!(!(&g + &t2).is_torsion_free());
+            // the cofactor multiplication kills the torsion component
+            assert_eq!((&g + &t4).mul_by_cofactor(), g.mul_by_cofactor());
+            assert!((&g + &t4).mul_by_cofactor().is_torsion_free());
+            // the complete formulas: doubling and adding a mixed-order point
+            let p = &g.scale_bytes(&[9]) + &t4;
+            assert_eq!(p.double(), &p + &p);
+            assert_eq!(&(&p + &t4) + &t4, &p + &t2);
+        }
+
+        // independently (sage/curve448.sage) computed (k, x, y) of k*G,
+        // little-endian
+        #[rustfmt::skip]
+        const KAT: &[([u8; 56], [u8; 56], [u8; 56])] = &[
+        (
+            // k = 0x2
+            [
+                0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+            ],
+            [
+                0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,
+                0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,0x55,
+                0xa9,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,
+                0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,0xaa,
+            ],
+            [
+                0xed,0x86,0x93,0xea,0xcd,0xfb,0xea,0xda,0x6b,0xa0,0xcd,0xd1,0xbe,0xb2,
+                0xbc,0xbb,0x98,0x30,0x2a,0x3a,0x83,0x65,0x65,0x0d,0xb8,0xc4,0xd8,0x8a,
+                0x72,0x6d,0xe3,0xb7,0xd7,0x4d,0x88,0x35,0xa0,0xd7,0x6e,0x03,0xb0,0xc2,
+                0x86,0x50,0x20,0xd6,0x59,0xb3,0x8d,0x04,0xd7,0x4a,0x63,0xe9,0x05,0xae,
+            ],
+        ),
+        (
+            // k = 0x3
+            [
+                0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+            ],
+            [
+                0x8f,0x2f,0xff,0x86,0x32,0x17,0x28,0x57,0x57,0xa8,0x5d,0x46,0x69,0xb7,
+                0x62,0xe8,0xd6,0x1f,0x27,0xf6,0xf7,0xcb,0xa9,0xda,0xe8,0xcf,0x3f,0x4a,
+                0x7a,0x07,0xba,0xe2,0xc7,0x82,0xda,0x8c,0x8b,0x1b,0x24,0x32,0x33,0x94,
+                0xb6,0x6c,0x31,0x64,0xbd,0x55,0x64,0xaf,0x08,0x91,0x6b,0x88,0x65,0x08,
+            ],
+            [
+                0xfc,0xd6,0x8e,0x58,0x13,0xac,0x22,0xb8,0xaf,0x2d,0xd0,0xfe,0x68,0x9a,
+                0xfa,0xbf,0xf0,0x67,0x67,0xdb,0x1b,0x33,0x3a,0xbb,0x58,0x1d,0x4e,0xec,
+                0x82,0x3c,0xe4,0xfc,0xb9,0xc3,0x56,0x23,0x95,0x8d,0x4a,0x9a,0x44,0xa6,
+                0x3a,0xd4,0x7a,0xda,0xcb,0x06,0xf7,0x5c,0x12,0xd5,0xdb,0xa8,0x05,0xe0,
+            ],
+        ),
+        (
+            // k = 0x5
+            [
+                0x05,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+            ],
+            [
+                0x34,0x00,0x03,0x92,0x10,0x9d,0xa9,0xd0,0x50,0xf9,0xc6,0xef,0x8c,0x2d,
+                0x7b,0xf0,0x96,0x3c,0x0c,0x92,0x7a,0xd5,0xc0,0x8b,0x80,0x12,0x88,0x95,
+                0xe8,0x61,0xd7,0x56,0xa7,0xad,0x62,0x85,0x72,0xcf,0xcb,0x80,0xef,0x0d,
+                0xb5,0xed,0x1e,0x60,0xa7,0x2b,0x0e,0xcb,0x8d,0xa4,0x35,0x93,0x9f,0x7a,
+            ],
+            [
+                0xeb,0x35,0xf4,0x72,0x14,0x73,0xb4,0x43,0x54,0x22,0x1f,0x88,0x12,0x55,
+                0x40,0x58,0x3c,0xb3,0xd2,0x59,0xee,0xa4,0xd7,0x27,0x71,0x01,0x98,0xb6,
+                0xf7,0x51,0x65,0xd8,0xce,0x8f,0xb1,0x3a,0x82,0xa1,0x0c,0x26,0xde,0x0a,
+                0x58,0xfd,0xe4,0x9c,0x10,0xb9,0xd3,0xed,0x17,0x25,0x1a,0x75,0xfd,0xad,
+            ],
+        ),
+        (
+            // k = 0x64
+            [
+                0x64,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+            ],
+            [
+                0x62,0x16,0xba,0xd6,0x77,0x5b,0x0a,0x11,0x71,0xb2,0x03,0x26,0xa4,0xbb,
+                0x77,0x71,0x15,0x6a,0xf4,0x36,0x5c,0x6a,0x0c,0x38,0xd0,0x3e,0x96,0x4b,
+                0x8b,0x95,0x66,0x7f,0xa0,0x6d,0xa5,0x07,0xf4,0xc8,0xe9,0x50,0x74,0x6b,
+                0xf6,0x7c,0x4d,0x1c,0xfe,0x1c,0xe8,0x3b,0x13,0x17,0xd6,0xfd,0xf7,0x98,
+            ],
+            [
+                0x5a,0xc7,0xa9,0x95,0xff,0xd2,0x6a,0x63,0xcc,0x30,0xe3,0xe8,0x85,0x90,
+                0x5e,0x4a,0x7b,0xc6,0xe5,0x1d,0x6f,0xc6,0x37,0x93,0x7a,0x3a,0xaa,0x6d,
+                0x13,0x2b,0x6d,0xf7,0xc2,0x7d,0x87,0x25,0x94,0x60,0x2f,0x2f,0x59,0xf5,
+                0x97,0x44,0xfc,0x1d,0x23,0xe0,0xda,0xd0,0x11,0x0e,0x2b,0x33,0x5b,0x50,
+            ],
+        ),
+        (
+            // k = 0x3e8
+            [
+                0xe8,0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+            ],
+            [
+                0x8f,0x68,0xe1,0xfb,0x4b,0x92,0x4b,0xc2,0x59,0x59,0xcb,0xdf,0x2a,0x31,
+                0xa8,0x64,0x53,0xc5,0x73,0x64,0x54,0xc3,0x5f,0xda,0x67,0x08,0x5b,0xeb,
+                0x47,0x82,0x09,0x05,0x2a,0x5c,0x0b,0xb0,0x14,0x43,0x73,0x04,0x39,0xa1,
+                0x9b,0x20,0xaf,0x98,0x04,0x8c,0x0c,0xf7,0xe2,0xdc,0x8c,0x67,0x65,0x96,
+            ],
+            [
+                0x18,0x90,0x33,0x61,0xf7,0x17,0xa5,0xb5,0xb8,0x50,0x14,0x17,0x44,0x77,
+                0x02,0x39,0x65,0x06,0x70,0xfe,0xd9,0xd0,0x01,0x67,0x10,0xdb,0xbc,0x1d,
+                0x16,0xf1,0x5d,0x1a,0xd6,0x6b,0x58,0x57,0xd3,0xc9,0x4c,0xe5,0xe2,0xc7,
+                0xda,0x24,0xc7,0xe7,0xbb,0x7e,0xa8,0x72,0x71,0x22,0x84,0x77,0x72,0xf2,
+            ],
+        ),
+        (
+            // k = 0x123456789abcdef
+            [
+                0xef,0xcd,0xab,0x89,0x67,0x45,0x23,0x01,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+                0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+            ],
+            [
+                0x22,0x80,0x8a,0x88,0x10,0x64,0x3c,0xd3,0xf6,0x16,0xee,0x91,0x3d,0x9c,
+                0x5f,0x96,0x82,0x3b,0xf1,0x9b,0x7a,0xcd,0x45,0xb0,0x07,0x5b,0x41,0xcb,
+                0x11,0x47,0x6f,0x5d,0x59,0x9e,0x6f,0x8c,0x1e,0x33,0x44,0x41,0x34,0x3b,
+                0xa4,0x0d,0x54,0x7e,0x98,0xcc,0xdd,0x04,0x04,0x3e,0xa3,0x39,0x29,0xef,
+            ],
+            [
+                0xf9,0xed,0x06,0x94,0x52,0x8c,0xd8,0x78,0xc3,0x49,0x9c,0x2e,0x9b,0xcc,
+                0x49,0xea,0x4b,0x14,0xf3,0x76,0xd2,0x9e,0x79,0xce,0x47,0x20,0xfb,0xe6,
+                0xde,0xb1,0x26,0xbe,0xb7,0xa2,0xa1,0x7b,0xc1,0xf3,0xb7,0x7e,0xd9,0xce,
+                0x0e,0xde,0xf8,0xba,0x25,0x88,0x5e,0x89,0x01,0x95,0xe4,0x44,0xd0,0x4d,
+            ],
+        ),
+        (
+            // k = 0x3fffffffffffffffffffffffffffffffffffffffffffffffffffffff7cca23e9c44edb49aed63690216cc2728dc58f552378c292ab5844f2
+            [
+                0xf2,0x44,0x58,0xab,0x92,0xc2,0x78,0x23,0x55,0x8f,0xc5,0x8d,0x72,0xc2,
+                0x6c,0x21,0x90,0x36,0xd6,0xae,0x49,0xdb,0x4e,0xc4,0xe9,0x23,0xca,0x7c,
+                0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
+                0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0x3f,
+            ],
+            [
+                0xa1,0x3f,0xf3,0x38,0xd4,0x57,0xd9,0xd9,0x71,0x6c,0xff,0x74,0x1e,0x7f,
+                0xc4,0xbc,0xee,0x9a,0x49,0xd5,0x08,0xe5,0x51,0xed,0x9b,0x5b,0x2c,0x5c,
+                0xda,0x1c,0x92,0x15,0x98,0xe8,0xf0,0xb8,0x8f,0x9a,0xeb,0x61,0x25,0xc9,
+                0x40,0xdd,0x59,0xea,0xe2,0xdd,0x12,0xf2,0x12,0x94,0x39,0x8f,0xe6,0xb0,
+            ],
+            [
+                0x14,0xfa,0x30,0xf2,0x5b,0x79,0x08,0x98,0xad,0xc8,0xd7,0x4e,0x2c,0x13,
+                0xbd,0xfd,0xc4,0x39,0x7c,0xe6,0x1c,0xff,0xd3,0x3a,0xd7,0xc2,0xa0,0x05,
+                0x1e,0x9c,0x78,0x87,0x40,0x98,0xa3,0x6c,0x73,0x73,0xea,0x4b,0x62,0xc7,
+                0xc9,0x56,0x37,0x20,0x76,0x88,0x24,0xbc,0xb6,0x6e,0x71,0x46,0x3f,0x69,
+            ],
+        ),
+        (
+            // k = 0x47d766f68615a534c453e373029221b140d06fff8f1eae3dcd5cec8c7256ad81bffdffc2ad50d53298bd97234be2390ed3ba0f9c160801d
+            [
+                0x1d,0x80,0x60,0xc1,0xf9,0xa0,0x3b,0xed,0x90,0x23,0xbe,0x34,0x72,0xd9,
+                0x8b,0x29,0x53,0x0d,0xd5,0x2a,0xfc,0xdf,0xff,0x1b,0xd8,0x6a,0x25,0xc7,
+                0xc8,0xce,0xd5,0xdc,0xe3,0xea,0xf1,0xf8,0xff,0x06,0x0d,0x14,0x1b,0x22,
+                0x29,0x30,0x37,0x3e,0x45,0x4c,0x53,0x5a,0x61,0x68,0x6f,0x76,0x7d,0x04,
+            ],
+            [
+                0x50,0x9b,0xd9,0xa4,0x24,0x78,0x50,0x7b,0xaa,0xfe,0xa5,0x5f,0xc4,0x86,
+                0xcb,0xa7,0x50,0x0d,0x24,0xd2,0x02,0xf3,0x10,0x44,0x80,0x03,0x94,0xca,
+                0x43,0x3c,0x0a,0x91,0xdc,0x83,0x17,0xd6,0x0a,0x42,0xf5,0xb4,0x16,0xe1,
+                0xb2,0x8e,0xcb,0x5c,0x71,0xa7,0xdc,0x2f,0x9c,0x90,0x96,0x53,0xc5,0xf2,
+            ],
+            [
+                0x8b,0xa2,0x8a,0xd2,0xef,0x80,0x9c,0xcf,0xb3,0x46,0x07,0x72,0x82,0xd8,
+                0x47,0xf3,0xbf,0x54,0x3f,0xd6,0x2e,0x51,0xd8,0x81,0xa0,0xa6,0xe8,0xfe,
+                0x9f,0x14,0x47,0x43,0x8a,0xcf,0xa0,0x7d,0x52,0xc6,0x13,0x5f,0xfd,0xab,
+                0xa1,0xd5,0x2f,0x28,0x7a,0xc0,0x89,0x1c,0x91,0x89,0xbb,0xf1,0xf7,0xea,
+            ],
+        ),
+        ];
+
+        #[test]
+        fn scale_kat() {
+            let g = Point::GENERATOR;
+            for (k, x, y) in KAT {
+                let k = sc_le(k);
+                let expected = Point::from_coordinate(&fe_le(x), &fe_le(y)).expect("on curve");
+                let (px, py) = g.scale(&k).to_affine();
+                assert_eq!((px, py), (fe_le(x), fe_le(y)));
+                assert_eq!(g.scale_vartime(&k), expected);
+                assert_eq!(Point::mul_base(&k), expected);
+                assert_eq!(&g * &k, expected);
+            }
+        }
+
+        #[test]
+        fn rfc8032_public_keys() {
+            // RFC 8032 section 7.4: the clamped secret scalars s (computed from
+            // the seeds by sage/curve448.sage) and the public keys s*B
+            let vectors = [
+                (
+                    "e83930a0cea0808ec7ed6667f472a588b411f0545ba4f3ee75025e1d38519cb9\
+                     05c036d81eeed17483f9f56615ceee4fa70501a71fc0bbb700",
+                    "5fd7449b59b461fd2ce787ec616ad46a1da1342485a70e1f8a0ea75d80e96778\
+                     edf124769b46c7061bd6783df1e50f6cd1fa1abeafe8256180",
+                ),
+                (
+                    "88a95e9035704f23c3797c2c82bac0c61577e0764bfeec45f763dcc6aa955151\
+                     afde0316048e0e01dc144bc269c3f98f3521ad8fd23afef200",
+                    "43ba28f430cdff456ae531545f7ecd0ac834a55d9358c0372bfa0c6c6798c086\
+                     6aea01eb00742802b8438ea4cb82169c235160627b4c3a9480",
+                ),
+            ];
+            fn hex57(s: &str) -> [u8; 57] {
+                core::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            }
+            for (s, a) in vectors {
+                let s = Scalar::init_from_bytes_mod_order_le(&hex57(s));
+                let a = hex57(a);
+                let p = Point::mul_base(&s);
+                assert_eq!(encode(&p), a);
+                // and decoding the public key gives the point back
+                let mut y = [0u8; 56];
+                y.copy_from_slice(&a[..56]);
+                let sign = if a[56] & 0x80 != 0 {
+                    Sign::Negative
+                } else {
+                    Sign::Positive
+                };
+                assert_eq!(Point::decompress(&fe_le(&y), sign), Some(p));
+            }
+        }
+
+        #[test]
+        fn compress_roundtrip() {
+            let g = Point::GENERATOR;
+            let (t2, t4) = torsion();
+            let mut points = vec![Point::IDENTITY, t2, t4.clone(), -&t4];
+            for k in [1u8, 2, 3, 7, 50, 255] {
+                let p = g.scale_bytes(&[k]);
+                points.push(&p + &t4);
+                points.push(-&p);
+                points.push(p);
+            }
+            for p in points {
+                let (y, sign) = p.compress();
+                assert_eq!(Point::decompress(&y, sign), Some(p));
+            }
+        }
+
+        #[test]
+        fn decompress_rejects() {
+            let one = FieldElement::one();
+            // x = 0 has no negative encoding
+            assert_eq!(
+                Point::decompress(&one, Sign::Positive),
+                Some(Point::IDENTITY)
+            );
+            assert_eq!(Point::decompress(&one, Sign::Negative), None);
+            assert_eq!(Point::decompress(&-&one, Sign::Positive), Some(torsion().0));
+            assert_eq!(Point::decompress(&-&one, Sign::Negative), None);
+            // about half of the y-coordinates are not on the curve, and the
+            // others decompress to a curve point of the requested sign
+            let (mut some, mut none) = (0, 0);
+            for v in 2..40u64 {
+                let y = FieldElement::from_u64(v);
+                for sign in [Sign::Positive, Sign::Negative] {
+                    match Point::decompress(&y, sign) {
+                        None => none += 1,
+                        Some(p) => {
+                            some += 1;
+                            let (x, py) = p.to_affine();
+                            assert_eq!(py, y);
+                            assert!(Point::from_coordinate(&x, &py).is_some());
+                            assert_eq!(p.compress().1, sign);
+                        }
+                    }
+                }
+            }
+            assert!(some > 0 && none > 0);
+        }
+
+        #[test]
+        fn sqrt_div() {
+            let u = FieldElement::from_u64(1234567);
+            let v = FieldElement::from_u64(89);
+            let r = (&u * &v.inverse()).square();
+            // a square quotient
+            let x = FieldElement::sqrt_div(&r, &FieldElement::one())
+                .into_option()
+                .unwrap();
+            assert_eq!(x.square(), r);
+            let rv = &r * &v;
+            let x = FieldElement::sqrt_div(&rv, &v).into_option().unwrap();
+            assert_eq!(x.square(), r);
+            // -1 is not a square, p = 3 mod 4
+            assert!(
+                FieldElement::sqrt_div(&-&r, &FieldElement::one())
+                    .into_option()
+                    .is_none()
+            );
+            // u = 0 gives 0, v = 0 nothing
+            let zero = FieldElement::zero();
+            assert!(
+                FieldElement::sqrt_div(&zero, &v)
+                    .into_option()
+                    .unwrap()
+                    .is_zero()
+            );
+            assert!(FieldElement::sqrt_div(&u, &zero).into_option().is_none());
+        }
+
+        #[test]
+        fn double_scalar_mul() {
+            let p = Point::GENERATOR.scale(&Scalar::from_u64(0xdead_beef));
+            let (_, t4) = torsion();
+            for s in sample_scalars() {
+                for k in sample_scalars() {
+                    for q in [&p, &(&p + &t4)] {
+                        let expected = &Point::mul_base(&s) + &q.scale(&k);
+                        assert_eq!(Point::double_scalar_mul_base_vartime(&s, &k, q), expected);
+                    }
+                }
+            }
+            let zero = Scalar::zero();
+            assert!(Point::double_scalar_mul_base_vartime(&zero, &zero, &p).is_identity());
+        }
+
+        #[test]
+        fn montgomery_isogeny() {
+            let g = Point::GENERATOR;
+            // the base points correspond
+            assert_eq!(g.to_montgomery_u(), Some(MontgomeryPoint::GENERATOR.u()));
+            // the map is a homomorphism: it commutes with the X448 ladder
+            for k in sample_scalars() {
+                let p = g.scale(&k);
+                let ladder = MontgomeryPoint::GENERATOR.scale(&k);
+                assert_eq!(p.to_montgomery_u_ct(), ladder.u());
+                assert_eq!(p.to_montgomery_u(), Some(ladder.u()));
+                // (u, v) is on curve448: v^2 = u^3 + A*u^2 + u
+                let (u, v) = p.to_montgomery().unwrap();
+                assert_eq!(u, ladder.u());
+                let a = <Curve as MontgomeryCurve>::A;
+                assert_eq!(
+                    v.square(),
+                    &(&(&u.square() * &u) + &(&a * &u.square())) + &u
+                );
+                // and the dual isogeny back is the multiplication by 4
+                assert_eq!(Point::from_montgomery(&u, &v), Some(p.mul_by_cofactor()));
+            }
+            // the 4-torsion is in the kernel: x = 0 points have no image, and the
+            // points of order 4 map to (0, 0), of order 2 on curve448
+            let (t2, t4) = torsion();
+            assert!(Point::IDENTITY.to_montgomery_u_ct().is_zero());
+            assert!(t2.to_montgomery_u_ct().is_zero());
+            assert_eq!(Point::IDENTITY.to_montgomery(), None);
+            assert_eq!(t2.to_montgomery_u(), None);
+            let (u, v) = t4.to_montgomery().unwrap();
+            assert!(u.is_zero() && v.is_zero());
+            // off-curve input is refused
+            let five = FieldElement::from_u64(5);
+            assert_eq!(Point::from_montgomery(&five, &five), None);
         }
     }
 }
