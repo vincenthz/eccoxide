@@ -151,64 +151,42 @@ fiat_field_solinas_impl!(
     le
 );
 
-/// p - 2 (big-endian), the exponent for the Fermat inverse a^(p-2)
-const PM2_BYTES: [u8; 56] = [
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfd,
-];
-
-/// (p + 1) / 4 (big-endian), the exponent for the square root (p ≡ 3 mod 4)
-const P14_BYTES: [u8; 56] = [
-    0x3f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc0, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
-
-/// (p - 3) / 4 (big-endian), the exponent of the square root of a quotient
-const PM3D4_BYTES: [u8; 56] = [
-    0x3f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-];
-
 impl FieldElement {
-    /// Fixed 4-bit windowed exponentiation by the big-endian constant exponent
-    /// `exp`. The exponent is public, so the control flow leaks nothing.
-    fn pow_const(&self, exp: &[u8]) -> Self {
-        // table[i] = self^i for i in 0..16
-        let mut table: [FieldElement; 16] = core::array::from_fn(|_| FieldElement::one());
-        table[1] = self.clone();
-        for i in 2..16 {
-            table[i] = &table[i - 1] * self;
-        }
+    /// `self^(2^n) * other`: `n` squarings and one multiplication, the step of
+    /// the addition chains below.
+    fn square_rep_mul(&self, n: usize, other: &FieldElement) -> Self {
+        &self.square_rep(n) * other
+    }
 
-        let mut acc = FieldElement::one();
-        let mut started = false;
-        for &byte in exp.iter() {
-            for &nibble in &[byte >> 4, byte & 0x0f] {
-                if started {
-                    acc = acc.square_rep(4);
-                }
-                if nibble != 0 {
-                    acc = if started {
-                        &acc * &table[nibble as usize]
-                    } else {
-                        table[nibble as usize].clone()
-                    };
-                    started = true;
-                }
-            }
-        }
-        acc
+    /// `self^((p-3)/4)`, the exponentiation behind [`Self::sqrt_div`],
+    /// [`Self::sqrt`] and [`Self::invert_or_zero`].
+    ///
+    /// `(p-3)/4 = 2^446 - 2^222 - 1` is 223 one bits, a zero and 222 one bits,
+    /// so writing `t_k = self^(2^k - 1)`, the result is `t_223^(2^223) * t_222`,
+    /// with `t_{a+b} = t_a^(2^b) * t_b` building up the `t_k`:
+    /// 445 squarings and 12 multiplications.
+    fn pow_p34(&self) -> Self {
+        let t1 = self;
+        let t2 = t1.square_rep_mul(1, t1);
+        let t3 = t2.square_rep_mul(1, t1);
+        let t6 = t3.square_rep_mul(3, &t3);
+        let t12 = t6.square_rep_mul(6, &t6);
+        let t24 = t12.square_rep_mul(12, &t12);
+        let t27 = t24.square_rep_mul(3, &t3);
+        let t54 = t27.square_rep_mul(27, &t27);
+        let t108 = t54.square_rep_mul(54, &t54);
+        let t111 = t108.square_rep_mul(3, &t3);
+        let t222 = t111.square_rep_mul(111, &t111);
+        let t223 = t222.square_rep_mul(1, t1);
+        t223.square_rep_mul(223, &t222)
     }
 
     /// Multiplicative inverse without the non-zero precondition: returns 0 for 0.
+    ///
+    /// `self^(p-2)`, with `p - 2 = 4 * (p-3)/4 + 1`: [`Self::pow_p34`], two
+    /// squarings and a multiplication.
     fn invert_or_zero(&self) -> Self {
-        self.pow_const(&PM2_BYTES)
+        self.pow_p34().square_rep_mul(2, self)
     }
 
     /// Get the multiplicative inverse
@@ -228,17 +206,13 @@ impl FieldElement {
 
     /// Compute a square root 'x' of the field element such that x*x = self
     ///
-    /// As p ≡ 3 (mod 4), the candidate root is `self^((p+1)/4)`. `None` is
-    /// returned when `self` is not a quadratic residue.
+    /// As p ≡ 3 (mod 4), the candidate root is `self^((p+1)/4)`, which is
+    /// `self * self^((p-3)/4)`. `None` is returned when `self` is not a
+    /// quadratic residue.
     pub fn sqrt(&self) -> CtOption<Self> {
-        let r = self.pow_const(&P14_BYTES);
+        let r = self * &self.pow_p34();
         let r2 = &r * &r;
         CtOption::from((r2.ct_eq(self), r))
-    }
-
-    /// `self^((p-3)/4)`, the exponentiation of [`Self::sqrt_div`].
-    fn pow_p34(&self) -> Self {
-        self.pow_const(&PM3D4_BYTES)
     }
 
     /// A square root of `u / v`, or `None` when `u / v` is not a square.
@@ -1489,6 +1463,66 @@ mod tests {
         fiat_field_unittest!(FieldElement);
         crate::fiat_field_safegcd_unittest!(FieldElement);
         fiat_field_sqrt_unittest!(FieldElement);
+
+        /// Left-to-right square-and-multiply by a big-endian exponent, the
+        /// plain reference for the addition chains.
+        fn pow_reference(x: &FieldElement, exp_be: &[u8]) -> FieldElement {
+            let mut acc = FieldElement::one();
+            for byte in exp_be {
+                for bit in (0..8).rev() {
+                    acc = acc.square();
+                    if (byte >> bit) & 1 == 1 {
+                        acc = &acc * x;
+                    }
+                }
+            }
+            acc
+        }
+
+        fn samples() -> [FieldElement; 6] {
+            let one = FieldElement::one();
+            [
+                FieldElement::zero(),
+                one.clone(),
+                -&one,
+                FieldElement::from_u64(5),
+                FieldElement::from_bytes_le(&[0x5au8; 56]).unwrap(),
+                FieldElement::from_bytes_le(&core::array::from_fn(|i| {
+                    (i as u8).wrapping_mul(37).wrapping_add(1)
+                }))
+                .unwrap(),
+            ]
+        }
+
+        #[test]
+        fn pow_p34_matches_reference() {
+            // (p - 3) / 4 = 2^446 - 2^222 - 1, big-endian
+            let mut e = [0xffu8; 56];
+            e[0] = 0x3f;
+            e[28] = 0xbf;
+            for x in samples() {
+                assert_eq!(x.pow_p34(), pow_reference(&x, &e));
+            }
+        }
+
+        #[test]
+        fn invert_or_zero_matches_safegcd() {
+            assert_eq!(FieldElement::zero().invert_or_zero(), FieldElement::zero());
+            for x in samples().iter().skip(1) {
+                assert_eq!(x.invert_or_zero(), x.inverse_safegcd());
+                assert_eq!(x * &x.invert_or_zero(), FieldElement::one());
+            }
+        }
+
+        #[test]
+        fn sqrt_of_squares() {
+            for x in samples() {
+                let r = x.square().sqrt().into_option().expect("a square");
+                assert!(r == x || r == -&x);
+            }
+            // -1 is not a square, as p = 3 mod 4
+            assert!((-&FieldElement::one()).sqrt().into_option().is_none());
+        }
     }
 
     mod sc {

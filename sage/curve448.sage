@@ -107,7 +107,6 @@ const("ED_D2_BYTES", 2 * d)
 const("ED_GX_BYTES", GX)
 const("ED_GY_BYTES", GY)
 const("ED_GT_BYTES", GX * GY)
-const("PM3D4_BYTES", (p - 3) // 4)
 print()
 
 # ---------------------------------------------------------------------------

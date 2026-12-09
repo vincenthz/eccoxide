@@ -79,8 +79,6 @@ refactor:
 
 ## edwards448 (performance)
 
-* [ ] addition chains for `pow_p34` / `sqrt` / `invert_or_zero` instead of
-  the generic 4-bit windowed exponentiation
 * [ ] consider the decaf approach: compute on the 4-isogenous twisted (`a = -1`)
   curve, whose addition is cheaper
 * [ ] `PrecomputedPoint` for repeated verification under one public key, as

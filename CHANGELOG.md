@@ -20,6 +20,10 @@
 - **edwards448**: with the `table` feature, `double_scalar_mul_base_vartime`
   reads the generator's multiples from a precomputed width-8 wNAF table
   (~10% faster Ed448 verification)
+- **curve448**: the field square root, the Fermat inverse (used by X448) and
+  the point decompression use a dedicated addition chain for
+  `x^((p-3)/4)` (445 squarings, 12 multiplications) instead of a generic
+  windowed exponentiation
 
 ## 0.6.0 - 2026-12-07
 
