@@ -34,6 +34,11 @@
   `carry_scmul_39081`: the X448 ladder multiplies by `(A+2)/4` and the
   edwards448 addition by `d = -39081` with them instead of a general field
   multiplication (~10% faster X448 and edwards448 point addition)
+- **curve448**: `curve448-optimised` feature (enabled by `curve448`): hand-written
+  Karatsuba multiplication and squaring for the base field, using
+  `φ^2 = φ + 1` with `φ = 2^224` (48 and 30 word multiplications against
+  fiat-crypto's 98 and 56), ~25% faster field multiplication and ~15-20%
+  faster X448 and Ed448. Tested limb for limb against the fiat-crypto routines
 
 ## 0.6.0 - 2026-12-07
 

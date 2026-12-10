@@ -81,7 +81,7 @@ sec2-params-unsupported = []
 ################################
 
 curve25519 = []
-curve448 = []
+curve448 = ["curve448-optimised"]
 bls12-381 = []
 jubjub = ["bls12-381"]
 
@@ -114,6 +114,12 @@ p521r1 = []
 # flag to support optimised handwritten implementation (replacing some fiat-crypto generated operation)
 p256r1-optimised = []
 p384r1-optimised = []
+
+# hand-written Karatsuba multiplication and squaring for the curve448 base
+# field (48 and 30 word multiplications against fiat-crypto's 98 and 56),
+# replacing the fiat-crypto generated ones; checked against them by the tests
+# but not formally verified
+curve448-optimised = []
 
 # SM2: the recommended 256-bit prime-field curve of the Chinese SM2 standard
 # (GB/T 32918 / GM/T 0003). A short Weierstrass curve with a = -3, wired like

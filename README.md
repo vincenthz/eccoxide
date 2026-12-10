@@ -101,6 +101,9 @@ Optimisation features:
 
 * `table` (default): embed fixed-base precomputation tables so `Point::mul_base` uses a
   constant-time comb (~4x faster); adds static data to the binary
+* `curve448-optimised` (enabled by `curve448`): hand-written Karatsuba multiplication and squaring for the
+  curve448 base field instead of the fiat-crypto generated ones (~15% faster X448
+  and Ed448); tested against fiat-crypto but not formally verified
 
 Protocols:
 

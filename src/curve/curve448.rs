@@ -63,6 +63,18 @@ const ORDER_LIMBS: [u64; GM_LIMBS_SIZE] = [
     0x2378c292ab5844f3,
 ];
 
+// The multiplication and squaring of the base field: the fiat-crypto
+// routines, or with the `curve448-optimised` feature the hand-written
+// Karatsuba ones of the `karatsuba` module, which keep the same contract.
+#[cfg(feature = "curve448-optimised")]
+mod karatsuba;
+#[cfg(not(feature = "curve448-optimised"))]
+use crate::curve::fiat::p448_solinas_64::{
+    fiat_p448_carry_mul as p448_carry_mul, fiat_p448_carry_square as p448_carry_square,
+};
+#[cfg(feature = "curve448-optimised")]
+use karatsuba::{carry_mul as p448_carry_mul, carry_square as p448_carry_square};
+
 // ***********************************************************************
 // Base field Fp (unsaturated solinas) tight-domain wrappers.
 //
@@ -108,7 +120,7 @@ const fn fiat_p448_mul_tight(
     let mut b_relaxed = fiat_p448_loose_field_element([0u64; FE_LIMBS_SIZE]);
     fiat_p448_relax(&mut a_relaxed, a);
     fiat_p448_relax(&mut b_relaxed, b);
-    fiat_p448_carry_mul(out, &a_relaxed, &b_relaxed);
+    p448_carry_mul(out, &a_relaxed, &b_relaxed);
 }
 
 const fn fiat_p448_square_tight(
@@ -117,7 +129,7 @@ const fn fiat_p448_square_tight(
 ) {
     let mut loose = fiat_p448_loose_field_element([0u64; FE_LIMBS_SIZE]);
     fiat_p448_relax(&mut loose, a);
-    fiat_p448_carry_square(out, &loose);
+    p448_carry_square(out, &loose);
 }
 
 const fn fiat_p448_carry_opp(
@@ -455,7 +467,7 @@ fn fe_sub(a: &Tight, b: &Tight) -> Loose {
 #[inline(always)]
 fn fe_mul(a: &Loose, b: &Loose) -> Tight {
     let mut out = TIGHT_ZERO;
-    fiat_p448_carry_mul(&mut out, a, b);
+    p448_carry_mul(&mut out, a, b);
     out
 }
 
@@ -463,7 +475,7 @@ fn fe_mul(a: &Loose, b: &Loose) -> Tight {
 #[inline(always)]
 fn fe_square(a: &Loose) -> Tight {
     let mut out = TIGHT_ZERO;
-    fiat_p448_carry_square(&mut out, a);
+    p448_carry_square(&mut out, a);
     out
 }
 
