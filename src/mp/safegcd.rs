@@ -30,7 +30,7 @@
 //! 2^BATCH * g' = gf * f + gg * g          r' = (gf * v + gg * r) / 2^BATCH
 //! ```
 //!
-//! For a 256-bit modulus, it means turning ~741 full-width passes into 12.
+//! For a 256-bit modulus, it means turning ~741 full-width passes into 13.
 //!
 //! The accumulators divide by `2^BATCH` per batch (a Montgomery-style
 //! reduction, [`update_acc`]) rather than multiplying up, which keeps them
@@ -44,15 +44,20 @@
 
 use crate::mp::ct::{Choice, CtSelect, CtZero};
 
-/// Number of divsteps performed per batch.
+/// Number of divsteps performed per batch, as two halves of [`HALF`].
 ///
 /// A batch runs on the low 64-bit limbs of `f` and `g`; each step shifts them
 /// right by one and pulls in a zero rather than the true next bit, so after
 /// `k` steps only the low `64 - k` bits are correct. Step `k` reads bit 0, so
-/// any `BATCH <= 63` is sound. 62 is the usual choice: it leaves two bits of
-/// slack and bounds the matrix entries by `2^62`, which keeps them (and their
-/// doubling) inside `i64`.
-const BATCH: u32 = 62;
+/// any `BATCH <= 63` is sound. The matrix entries are bounded by `2^BATCH`,
+/// which stays inside `i64`.
+const BATCH: u32 = 2 * HALF;
+
+/// Number of divsteps accumulated into one packed matrix by [`half_divsteps`].
+///
+/// After `k` steps `|u| + |v| <= 2^k`, so with 30 steps each entry fits a
+/// signed 32-bit lane with room to spare.
+const HALF: u32 = 30;
 
 const MASK: u64 = (1u64 << BATCH) - 1;
 
@@ -68,8 +73,9 @@ struct TransitionMatrix {
     gg: i64,
 }
 
-/// Run [`BATCH`] divsteps on the low limbs, returning the new `eta` and the
-/// transition matrix. Branch-free in `f` and `g`.
+/// Run [`HALF`] divsteps on the low limbs `f` and `g`, updating them and
+/// `eta` in place and returning the transition matrix of these steps.
+/// Branch-free in `f` and `g`.
 ///
 /// `eta` is `-delta`, which makes "is a swap possible" (`delta > 0`) just the
 /// sign bit. The swap itself never materialises as a select: negating `f` and
@@ -82,43 +88,79 @@ struct TransitionMatrix {
 /// g odd:     g +=  f  =>  g + f ;  f unchanged             ; then g >>= 1
 /// g even:    g, f unchanged                                ; then g >>= 1
 /// ```
-fn divsteps(mut eta: i64, mut f: u64, mut g: u64) -> (i64, TransitionMatrix) {
-    let (mut u, mut v, mut q, mut r) = (1i64, 0i64, 0i64, 1i64);
+///
+/// Each matrix row is packed into a single word, `uv = u + v * 2^32` and
+/// `qr = q + r * 2^32`, as exact integers: the row operations (negate, add,
+/// double) are linear, so they act on both entries at once, and with every
+/// entry below `2^31` in magnitude the packed value never overflows and
+/// unpacks exactly. Besides halving the matrix work, this leaves the loop
+/// without the pairs of identical operations that LLVM would otherwise
+/// vectorise, which on aarch64 put register transfers between the integer and
+/// vector units on the dependency chain of every step (making a 448-bit
+/// inversion 1.5x slower).
+#[inline(always)]
+fn half_divsteps(eta: &mut i64, f: &mut u64, g: &mut u64) -> TransitionMatrix {
+    let (mut e, mut f_lo, mut g_lo) = (*eta, *f, *g);
+    let mut uv: i64 = 1; // (u, v) = (1, 0)
+    let mut qr: i64 = 1 << 32; // (q, r) = (0, 1)
 
     let mut i = 0;
-    while i < BATCH {
-        let c1 = eta >> 63; // all ones when a swap is possible
-        let c2 = (g & 1).wrapping_neg() as i64; // all ones when g is odd
+    while i < HALF {
+        let c1 = e >> 63; // all ones when a swap is possible
+        let c2 = (g_lo & 1).wrapping_neg() as i64; // all ones when g is odd
 
-        // ±f and +/-(f-row), folded into g and the g-row
-        let x = ((f as i64) ^ c1).wrapping_sub(c1);
-        let y = (u ^ c1).wrapping_sub(c1);
-        let z = (v ^ c1).wrapping_sub(c1);
-        g = (g as i64).wrapping_add(x & c2) as u64;
-        q = q.wrapping_add(y & c2);
-        r = r.wrapping_add(z & c2);
+        // ±f and ±(f-row), folded into g and the g-row
+        let x = ((f_lo as i64) ^ c1).wrapping_sub(c1);
+        let y = (uv ^ c1).wrapping_sub(c1);
+        g_lo = (g_lo as i64).wrapping_add(x & c2) as u64;
+        qr = qr.wrapping_add(y & c2);
 
         // a swap needs g odd too; fold the updated g-row back into the f-row
         let c1 = c1 & c2;
-        eta = (eta ^ c1).wrapping_sub(c1.wrapping_add(1));
-        f = f.wrapping_add(g & (c1 as u64));
-        u = u.wrapping_add(q & c1);
-        v = v.wrapping_add(r & c1);
+        e = (e ^ c1).wrapping_sub(c1.wrapping_add(1));
+        f_lo = f_lo.wrapping_add(g_lo & (c1 as u64));
+        uv = uv.wrapping_add(qr & c1);
 
-        g >>= 1;
-        u <<= 1;
-        v <<= 1;
+        g_lo >>= 1;
+        uv <<= 1;
 
         i += 1;
     }
 
+    *eta = e;
+    *f = f_lo;
+    *g = g_lo;
+
+    // the low lane, sign-extended, is the low entry; what remains is exactly
+    // the high entry times 2^32
+    let u = uv as i32 as i64;
+    let q = qr as i32 as i64;
+    TransitionMatrix {
+        ff: u,
+        fg: (uv - u) >> 32,
+        gf: q,
+        gg: (qr - q) >> 32,
+    }
+}
+
+/// Run [`BATCH`] divsteps on the low limbs, returning the new `eta` and the
+/// transition matrix.
+///
+/// The two halves continue on the same `f` and `g` (the second half's steps
+/// still read correct low bits, `BATCH <= 63`), and their matrices compose as
+/// `M = M2 * M1`: `M1` maps the start to `2^HALF` times the midpoint and `M2`
+/// the midpoint to `2^HALF` times the end. Each row of `M` sums to at most
+/// `(|u2| + |v2|) * 2^HALF <= 2^BATCH` in magnitude, the usual bound.
+fn divsteps(mut eta: i64, mut f: u64, mut g: u64) -> (i64, TransitionMatrix) {
+    let m1 = half_divsteps(&mut eta, &mut f, &mut g);
+    let m2 = half_divsteps(&mut eta, &mut f, &mut g);
     (
         eta,
         TransitionMatrix {
-            ff: u,
-            fg: v,
-            gf: q,
-            gg: r,
+            ff: m2.ff * m1.ff + m2.fg * m1.gf,
+            fg: m2.ff * m1.fg + m2.fg * m1.gg,
+            gf: m2.gf * m1.ff + m2.gg * m1.gf,
+            gg: m2.gf * m1.fg + m2.gg * m1.gg,
         },
     )
 }
@@ -388,4 +430,69 @@ fn converged<const S: usize>(f: &[u64; S], g: &[u64; S]) -> bool {
         i += 1;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One divstep at a time, on unpacked matrix entries: the reference for
+    /// the packed halves.
+    fn divsteps_reference(mut eta: i64, mut f: u64, mut g: u64) -> (i64, TransitionMatrix) {
+        let (mut u, mut v, mut q, mut r) = (1i64, 0i64, 0i64, 1i64);
+        for _ in 0..BATCH {
+            let c1 = eta >> 63;
+            let c2 = (g & 1).wrapping_neg() as i64;
+            g = (g as i64).wrapping_add((((f as i64) ^ c1).wrapping_sub(c1)) & c2) as u64;
+            q = q.wrapping_add(((u ^ c1).wrapping_sub(c1)) & c2);
+            r = r.wrapping_add(((v ^ c1).wrapping_sub(c1)) & c2);
+            let c1 = c1 & c2;
+            eta = (eta ^ c1).wrapping_sub(c1.wrapping_add(1));
+            f = f.wrapping_add(g & (c1 as u64));
+            u = u.wrapping_add(q & c1);
+            v = v.wrapping_add(r & c1);
+            g >>= 1;
+            u <<= 1;
+            v <<= 1;
+        }
+        let m = TransitionMatrix {
+            ff: u,
+            fg: v,
+            gf: q,
+            gg: r,
+        };
+        (eta, m)
+    }
+
+    #[test]
+    fn packed_divsteps_match_reference() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        // random odd f and any g, plus g with long runs of low zero bits (no
+        // swaps: the matrix entries reach 2^BATCH); eta near its starting
+        // range and further out
+        for i in 0..100_000 {
+            let f = next() | 1;
+            let g = match i % 4 {
+                0 => next() << (next() % 64),
+                _ => next(),
+            };
+            let eta = (next() % 129) as i64 - 64;
+            let (e, m) = divsteps(eta, f, g);
+            let (re, rm) = divsteps_reference(eta, f, g);
+            assert_eq!(
+                (e, m.ff, m.fg, m.gf, m.gg),
+                (re, rm.ff, rm.fg, rm.gf, rm.gg),
+                "eta={eta} f={f:#x} g={g:#x}"
+            );
+        }
+        // g = 0: no step does anything but double the f-row
+        let (_, m) = divsteps(-1, 1, 0);
+        assert_eq!((m.ff, m.fg, m.gf, m.gg), (1 << BATCH, 0, 0, 1));
+    }
 }

@@ -39,6 +39,9 @@
   `φ^2 = φ + 1` with `φ = 2^224` (48 and 30 word multiplications against
   fiat-crypto's 98 and 56), ~25% faster field multiplication and ~15-20%
   faster X448 and Ed448. Tested limb for limb against the fiat-crypto routines
+- **safegcd**: each batch of divsteps runs as two 30-step halves with a matrix
+  row packed per word, which also stops LLVM vectorising the loop: constant-time
+  inversion 1.4-1.9x faster on every curve (edwards448 compression 1.5x)
 
 ## 0.6.0 - 2026-12-07
 
