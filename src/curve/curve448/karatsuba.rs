@@ -187,6 +187,16 @@ pub(crate) const fn carry_mul(
     out.0 = combine(&p0, &p1, &p2);
 }
 
+/// The square of loose limbs, as tight limbs.
+#[inline(always)]
+const fn square_limbs(a: &[u64; 8]) -> [u64; 8] {
+    let (a_lo, a_hi, a_sum) = halves(a);
+    let p0 = sqr4(&a_lo);
+    let p1 = sqr4(&a_hi);
+    let p2 = sqr4(&a_sum);
+    combine(&p0, &p1, &p2)
+}
+
 /// `a^2`, from a loose operand to a tight result: the contract of
 /// `fiat_p448_carry_square`.
 #[inline]
@@ -194,11 +204,28 @@ pub(crate) const fn carry_square(
     out: &mut fiat_p448_tight_field_element,
     a: &fiat_p448_loose_field_element,
 ) {
-    let (a_lo, a_hi, a_sum) = halves(&a.0);
-    let p0 = sqr4(&a_lo);
-    let p1 = sqr4(&a_hi);
-    let p2 = sqr4(&a_sum);
-    out.0 = combine(&p0, &p1, &p2);
+    out.0 = square_limbs(&a.0);
+}
+
+/// `a^(2^n)`, tight to tight: `n` successive squarings, the runs of the
+/// exponentiation addition chains.
+///
+/// Each squaring's tight output is a valid loose input for the next, and the
+/// whole run is one loop with the squaring inlined, so the limbs stay in
+/// registers. Through [`carry_square`], a call per squaring, they would go
+/// through memory each time, on the critical path of a chain where every
+/// squaring waits for the previous one.
+pub(crate) const fn square_n(
+    a: &fiat_p448_tight_field_element,
+    n: usize,
+) -> fiat_p448_tight_field_element {
+    let mut x = a.0;
+    let mut i = 0;
+    while i < n {
+        x = square_limbs(&x);
+        i += 1;
+    }
+    fiat_p448_tight_field_element(x)
 }
 
 #[cfg(test)]
@@ -305,6 +332,23 @@ mod tests {
             let b = rng.loose();
             check_mul(&a, &b);
             check_square(&a);
+        }
+    }
+
+    #[test]
+    fn square_n_is_repeated_squaring() {
+        let mut rng = Rng(0xfedc_ba98_7654_3210);
+        for n in [0, 1, 2, 3, 27, 111] {
+            // a tight starting point: square once from a loose one
+            let mut a = TIGHT_ZERO;
+            fiat_p448_carry_square(&mut a, &rng.loose());
+            let mut expected = a;
+            for _ in 0..n {
+                let mut next = TIGHT_ZERO;
+                fiat_p448_carry_square(&mut next, &fiat_p448_loose_field_element(expected.0));
+                expected = next;
+            }
+            assert_eq!(square_n(&a, n).0, expected.0, "n = {n}");
         }
     }
 }

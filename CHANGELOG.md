@@ -42,6 +42,8 @@
 - **safegcd**: each batch of divsteps runs as two 30-step halves with a matrix
   row packed per word, which also stops LLVM vectorising the loop: constant-time
   inversion 1.4-1.9x faster on every curve (edwards448 compression 1.5x)
+- **curve448**: the squaring runs of the addition chains keep the limbs in
+  registers: square root and edwards448 decompression ~12% faster
 
 ## 0.6.0 - 2026-12-07
 

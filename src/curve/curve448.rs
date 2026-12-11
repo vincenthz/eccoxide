@@ -164,10 +164,23 @@ fiat_field_solinas_impl!(
 );
 
 impl FieldElement {
+    /// `self^(2^n)`: `n` squarings, kept in registers from one to the next
+    /// (see `karatsuba::square_n`).
+    #[cfg(feature = "curve448-optimised")]
+    fn square_n(&self, n: usize) -> Self {
+        FieldElement(karatsuba::square_n(&self.0, n))
+    }
+
+    /// `self^(2^n)`: `n` squarings.
+    #[cfg(not(feature = "curve448-optimised"))]
+    fn square_n(&self, n: usize) -> Self {
+        self.square_rep(n)
+    }
+
     /// `self^(2^n) * other`: `n` squarings and one multiplication, the step of
     /// the addition chains below.
     fn square_rep_mul(&self, n: usize, other: &FieldElement) -> Self {
-        &self.square_rep(n) * other
+        &self.square_n(n) * other
     }
 
     /// `self^((p-3)/4)`, the exponentiation behind [`Self::sqrt_div`],
