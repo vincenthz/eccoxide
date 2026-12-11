@@ -957,7 +957,13 @@ macro_rules! fiat_field_solinas_impl {
             /// result in a panic
             pub fn inverse_safegcd(&self) -> Self {
                 assert!(!self.is_zero());
+                self.inverse_safegcd_or_zero()
+            }
 
+            /// [`Self::inverse_safegcd`] without the non-zero precondition:
+            /// returns 0 for 0, in constant time, as the Fermat inverse
+            /// `self^(p-2)` does.
+            pub(crate) fn inverse_safegcd_or_zero(&self) -> Self {
                 /// saturated 64-bit limbs a field element occupies
                 const SAT: usize = ($FE::SIZE_BITS + 63) / 64;
                 /// bytes of the canonical encoding

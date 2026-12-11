@@ -335,7 +335,9 @@ pub(crate) fn iterations<const S: usize>(msat: &[u64; S]) -> usize {
 ///   the fiat-crypto `msat` routine): one limb wider than a field element so
 ///   that `f` and `g` have room for their sign.
 /// * `a` is the value to invert, little-endian, reduced, and *not* in the
-///   Montgomery domain.
+///   Montgomery domain. It may be zero, for which the result is zero: with
+///   `g = 0` no divstep swaps or adds, every batch matrix is
+///   `diag(2^BATCH, 1)`, and the accumulator `v` stays at its initial zero.
 /// * `one` seeds the accumulator with the representation of `1`: pass the
 ///   Montgomery one to get the result as a Montgomery representative, since
 ///   the accumulators only ever undergo mod-`m` linear maps.
@@ -397,7 +399,7 @@ pub(crate) fn inverse<const L: usize, const S: usize>(
     // That convergence is what the step count is chosen to guarantee, so check
     // it in debug builds rather than trusting the bound silently.
     debug_assert!(
-        converged(&f, &g),
+        converged(&f, &g) || (a.iter().all(|&x| x == 0) && f == *msat && v == [0u64; L]),
         "safegcd did not converge in {} steps",
         iterations
     );

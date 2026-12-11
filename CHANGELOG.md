@@ -44,6 +44,9 @@
   inversion 1.4-1.9x faster on every curve (edwards448 compression 1.5x)
 - **curve448**: the squaring runs of the addition chains keep the limbs in
   registers: square root and edwards448 decompression ~12% faster
+- **curve448**: the X448 ladder and `Point::to_montgomery_u_ct` invert with
+  safegcd (now also defined at zero) instead of the Fermat exponentiation
+  (~4% faster X448)
 
 ## 0.6.0 - 2026-12-07
 

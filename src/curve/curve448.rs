@@ -184,7 +184,7 @@ impl FieldElement {
     }
 
     /// `self^((p-3)/4)`, the exponentiation behind [`Self::sqrt_div`],
-    /// [`Self::sqrt`] and [`Self::invert_or_zero`].
+    /// [`Self::sqrt`] and [`Self::inverse_fermat`].
     ///
     /// `(p-3)/4 = 2^446 - 2^222 - 1` is 223 one bits, a zero and 222 one bits,
     /// so writing `t_k = self^(2^k - 1)`, the result is `t_223^(2^223) * t_222`,
@@ -206,12 +206,11 @@ impl FieldElement {
         t223.square_rep_mul(223, &t222)
     }
 
-    /// Multiplicative inverse without the non-zero precondition: returns 0 for 0.
-    ///
-    /// `self^(p-2)`, with `p - 2 = 4 * (p-3)/4 + 1`: [`Self::pow_p34`], two
-    /// squarings and a multiplication.
+    /// Multiplicative inverse without the non-zero precondition: returns 0 for
+    /// 0, in constant time (the safegcd inversion, faster than the Fermat
+    /// exponentiation).
     fn invert_or_zero(&self) -> Self {
-        self.pow_p34().square_rep_mul(2, self)
+        self.inverse_safegcd_or_zero()
     }
 
     /// Get the multiplicative inverse
@@ -224,9 +223,12 @@ impl FieldElement {
     /// Get the multiplicative inverse
     ///
     /// Note that 0 doesn't have a multiplicative inverse and will result in a panic
+    ///
+    /// `self^(p-2)`, with `p - 2 = 4 * (p-3)/4 + 1`: the `(p-3)/4` power, two
+    /// squarings and a multiplication.
     pub fn inverse_fermat(&self) -> Self {
         assert!(!self.is_zero());
-        self.invert_or_zero()
+        self.pow_p34().square_rep_mul(2, self)
     }
 
     /// Compute a square root 'x' of the field element such that x*x = self
@@ -1704,10 +1706,15 @@ mod tests {
         }
 
         #[test]
-        fn invert_or_zero_matches_safegcd() {
+        fn invert_or_zero_matches_fermat() {
+            // zero, and zero in a non-canonical representation (the limbs of p)
             assert_eq!(FieldElement::zero().invert_or_zero(), FieldElement::zero());
+            assert_eq!(
+                (-&FieldElement::zero()).invert_or_zero(),
+                FieldElement::zero()
+            );
             for x in samples().iter().skip(1) {
-                assert_eq!(x.invert_or_zero(), x.inverse_safegcd());
+                assert_eq!(x.invert_or_zero(), x.inverse_fermat());
                 assert_eq!(x * &x.invert_or_zero(), FieldElement::one());
             }
         }
